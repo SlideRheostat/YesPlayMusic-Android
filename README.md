@@ -103,6 +103,7 @@ androidx.appcompat:appcompat:1.6.1
 com.google.android.material:material:1.12.0
 androidx.constraintlayout:constraintlayout:2.1.4
 androidx.recyclerview:recyclerview:1.3.2
+androidx.viewpager2:viewpager2:1.0.0
 com.google.zxing:core:3.5.3
 ```
 
@@ -146,9 +147,14 @@ LiteMusicAndroid/
 │       │       ├── ArtistActivity.kt
 │       │       ├── LoginActivity.kt
 │       │       ├── SettingsActivity.kt
+│       │       ├── CachedSongsActivity.kt
+│       │       ├── HistoryActivity.kt
+│       │       ├── AboutActivity.kt
 │       │       ├── SongAdapter.kt
 │       │       ├── LikedStore.kt
 │       │       ├── MiniPlayerController.kt
+│       │       ├── ThemeAccent.kt      运行时主题色着色
+│       │       ├── TabStrip.kt         分类条指示器的纯计算
 │       │       ├── MiniProgressRing.kt
 │       │       └── CenteredRippleLayout.kt
 │       └── res/
@@ -225,7 +231,7 @@ UI 层
 - Android Studio
 - JDK 17 或更高版本
 - Android SDK 36
-- Gradle 9.6.0（当前仓库未包含 Gradle Wrapper）
+- Gradle 9.9.0（仓库包含 Gradle Wrapper）
 
 ### 配置 SDK
 
@@ -237,10 +243,10 @@ sdk.dir=C\:\\Users\\<用户名>\\AppData\\Local\\Android\\Sdk
 
 ### 构建 Debug APK
 
-使用 Android Studio 打开 `LiteMusicAndroid` 目录，或使用本地 Gradle：
+使用 Android Studio 打开 `LiteMusicAndroid` 目录，或使用仓库自带的 Wrapper：
 
 ```bash
-gradle :app:assembleDebug
+./gradlew :app:assembleDebug
 ```
 
 输出文件：
@@ -251,8 +257,8 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ### 版本信息
 
-- `versionName`: 3.4.1
-- `versionCode`: 70
+- `versionName`: 3.6.25
+- `versionCode`: 114
 - `applicationId`: `com.yesplaymusic.mobile`
 - 源码 namespace: `com.litemusic`
 

@@ -54,6 +54,22 @@ object HistoryStore {
     @Synchronized
     fun songs(): List<Song> = songs.toList()
 
+    /** 合并云端听歌排行中的歌曲，保证多设备历史尽量一致（已存在的不重复） */
+    @Synchronized
+    fun mergeCloud(cloudSongs: List<Song>) {
+        if (cloudSongs.isEmpty()) return
+        val existing = songs.mapTo(HashSet()) { it.id }
+        var changed = false
+        for (s in cloudSongs) {
+            if (s.id <= 0 || existing.contains(s.id)) continue
+            existing.add(s.id)
+            songs.add(s)
+            changed = true
+            while (songs.size > MAX) songs.removeAt(songs.size - 1)
+        }
+        if (changed) persist()
+    }
+
     /** 历史记录歌单（放在歌单列表最后，使用本地封面） */
     fun playlist(ctx: Context): Playlist = Playlist(
         id = PLAYLIST_ID,

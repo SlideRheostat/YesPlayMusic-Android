@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 我喜欢的音乐卡片：从矩形中心向四周丝滑扩散的局部压暗 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:type="radial"
+        android:centerX="0.5"
+        android:centerY="0.5"
+        android:gradientRadius="150dp"
+        android:startColor="#B3000000"
+        android:endColor="#00000000" />
+</shape>

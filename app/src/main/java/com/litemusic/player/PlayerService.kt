@@ -15,15 +15,20 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
 import com.litemusic.Api
 import com.litemusic.AudioCache
 import com.litemusic.HistoryStore
 import com.litemusic.ImageLoader
+import com.litemusic.Parser
 import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.ui.PlayerActivity
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 后台播放服务：MediaPlayer + 前台通知 + 播放队列。
@@ -49,7 +54,31 @@ class PlayerService : Service() {
         const val MODE_SHUFFLE = 2
 
         var instance: PlayerService? = null
-        val listeners = ArrayList<Listener>()
+
+        /**
+         * 监听器弱引用：页面在 onStop 注销是约定，但若因异常路径漏掉，
+         * 持有强引用会把已销毁的 Activity 永久留在静态列表里造成泄漏。
+         */
+        private val listenerRefs = ArrayList<java.lang.ref.WeakReference<Listener>>()
+
+        fun addListener(listener: Listener) {
+            synchronized(listenerRefs) {
+                listenerRefs.removeAll { it.get() == null || it.get() === listener }
+                listenerRefs.add(java.lang.ref.WeakReference(listener))
+            }
+        }
+
+        fun removeListener(listener: Listener) {
+            synchronized(listenerRefs) {
+                listenerRefs.removeAll { it.get() == null || it.get() === listener }
+            }
+        }
+
+        /** 回调前取快照，避免遍历期间列表被修改 */
+        private fun listenerSnapshot(): List<Listener> = synchronized(listenerRefs) {
+            listenerRefs.removeAll { it.get() == null }
+            listenerRefs.mapNotNull { it.get() }
+        }
 
         fun ensureStarted(ctx: Context) {
             val i = Intent(ctx, PlayerService::class.java)
@@ -93,6 +122,7 @@ class PlayerService : Service() {
     }
 
     private var mp: MediaPlayer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private val handler = Handler(Looper.getMainLooper())
     private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
@@ -136,10 +166,17 @@ class PlayerService : Service() {
     private var preferCached = false
 
     /**
-     * 随机播放的“已播放顺序”栈：每次随机下一首前压入当前索引，
-     * 上一首时按栈回溯，保证随机模式下仍能严格按实际播放顺序返回。
+     * 真实播放顺序（queue 下标）。顺序模式下即 0..n-1；
+     * 随机模式下提前打乱好整轮顺序，播放列表面板展示的就是真实未来顺序。
      */
-    private val shuffleHistory = ArrayList<Int>()
+    private val order = ArrayList<Int>()
+    private var orderPos = 0
+
+    /** 播放列表面板条目：歌曲 + 是否为当前播放 + 队列下标 */
+    data class QueueEntry(val song: Song, val current: Boolean, val index: Int)
+
+    /** 用户主动停止服务后不再自动拉起 */
+    private var stoppedByUser = false
 
     /**
      * 连续播放失败计数。达到队列长度后停止跳歌，
@@ -159,7 +196,7 @@ class PlayerService : Service() {
             if (p != null && playing) {
                 val pos = try { p.currentPosition } catch (e: Exception) { lastPosition }
                 lastPosition = pos
-                for (l in ArrayList(listeners)) l.onProgress(pos, duration)
+                for (l in listenerSnapshot()) l.onProgress(pos, duration)
                 handler.postDelayed(this, 500)
             }
         }
@@ -184,12 +221,24 @@ class PlayerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PLAY -> togglePlay()
-            ACTION_RESUME -> compatPlay()
+            ACTION_PLAY -> {
+                if (queue.isEmpty()) restoreSession()
+                togglePlay()
+            }
+            ACTION_RESUME -> {
+                // 服务被系统回收后由保活闹钟拉起：恢复上次队列并继续播放
+                if (queue.isEmpty() && restoreSession()) {
+                    playCurrent()
+                } else {
+                    compatPlay()
+                }
+            }
             ACTION_PAUSE -> pause()
             ACTION_PREV -> prev()
             ACTION_NEXT -> next()
             ACTION_STOP -> {
+                stoppedByUser = true
+                clearSession()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -197,11 +246,35 @@ class PlayerService : Service() {
         return START_STICKY
     }
 
+    /** 进程/服务被系统回收后，资源仍在时把服务拉回来继续播放 */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!stoppedByUser && queue.isNotEmpty()) {
+            val restart = Intent(this, PlayerService::class.java).setAction(ACTION_RESUME)
+            var flags = PendingIntent.FLAG_UPDATE_CURRENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags = flags or PendingIntent.FLAG_IMMUTABLE
+            }
+            val pi = PendingIntent.getService(this, 100, restart, flags)
+            try {
+                val am = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+                am.set(
+                    android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 1500,
+                    pi,
+                )
+            } catch (_: Exception) {
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         scrobbleCurrent(completed = false)
+        if (!stoppedByUser) saveSession()
         handler.removeCallbacks(ticker)
         try { unregisterReceiver(noisyReceiver) } catch (_: Exception) {}
         unregisterMediaButtons()
+        releaseWakeLock()
         mp?.release()
         mp = null
         try { abandonAudioFocus() } catch (_: Exception) {}
@@ -220,19 +293,13 @@ class PlayerService : Service() {
         if (songs.isEmpty()) return
         // 新队列替换当前播放前，先结算上一首的播放记录
         scrobbleCurrent(completed = false)
-        val sameQueue = songs === queue
-        val previousIndex = index
         queue = songs
         preferCached = cached
         consecutiveFailures = 0
-        // 随机模式下，同一队列内手动点歌也要记录上一首；换队列则无法映射旧索引
-        if (mode == MODE_SHUFFLE && sameQueue && previousIndex in songs.indices) {
-            shuffleHistory.add(previousIndex)
-        } else if (!sameQueue) {
-            shuffleHistory.clear()
-        }
         val i = startIndex.coerceIn(0, songs.size - 1)
         index = i
+        rebuildOrder(i)
+        saveSession()
         playCurrent()
     }
 
@@ -266,9 +333,70 @@ class PlayerService : Service() {
             playing = false
             // 立即停止进度轮询；暂停后不再触碰 MediaPlayer
             handler.removeCallbacks(ticker)
+            releaseWakeLock()
+            saveSession()
             notifyState()
         } catch (e: Exception) {
         }
+    }
+
+    /** 播放列表面板：直接跳到指定下标（顺序以当前真实播放顺序为准） */
+    fun playAt(target: Int) {
+        if (queue.isEmpty() || target !in queue.indices || target == index) return
+        scrobbleCurrent(completed = false)
+        val pos = order.indexOf(target)
+        if (pos >= 0) {
+            orderPos = pos
+        } else {
+            rebuildOrder(target)
+        }
+        index = target
+        playCurrent()
+    }
+
+    /** 队列窗口：当前歌曲前后若干首，按真实播放顺序返回 */
+    fun queueWindow(back: Int, ahead: Int): List<QueueEntry> {
+        if (queue.isEmpty()) return emptyList()
+        if (order.isEmpty()) rebuildOrder(index)
+        if (mode == MODE_SHUFFLE) ensureOrderAhead(ahead + 1)
+        val out = ArrayList<QueueEntry>(back + ahead + 1)
+        for (p in (orderPos - back)..(orderPos + ahead)) {
+            val idx = order.getOrNull(p) ?: continue
+            val song = queue.getOrNull(idx) ?: continue
+            out.add(QueueEntry(song, p == orderPos, idx))
+        }
+        return out
+    }
+
+    private fun rebuildOrder(startIndex: Int) {
+        order.clear()
+        if (queue.isEmpty()) {
+            orderPos = 0
+            return
+        }
+        if (mode == MODE_SHUFFLE) {
+            val rest = queue.indices.filter { it != startIndex }.shuffled()
+            order.add(startIndex)
+            order.addAll(rest)
+        } else {
+            order.addAll(queue.indices)
+        }
+        orderPos = order.indexOf(startIndex).coerceAtLeast(0)
+    }
+
+    /** 随机模式：保证从当前位置往后至少还有 minAhead 首，用完时再追加一轮随机 */
+    private fun ensureOrderAhead(minAhead: Int) {
+        if (mode != MODE_SHUFFLE || queue.isEmpty()) return
+        if (orderPos + minAhead < order.size) return
+        val last = order.lastOrNull()
+        val fresh = queue.indices.shuffled().toMutableList()
+        // 避免新一轮第一首与上一首重复
+        if (fresh.size > 1 && fresh.first() == last) {
+            val t = fresh[0]
+            fresh[0] = fresh[1]
+            fresh[1] = t
+        }
+        order.addAll(fresh)
     }
 
     fun seekTo(ms: Int) {
@@ -277,7 +405,7 @@ class PlayerService : Service() {
             p.seekTo(ms)
             lastPosition = ms
             updateSessionState()
-            for (l in ArrayList(listeners)) l.onProgress(ms, duration)
+            for (l in listenerSnapshot()) l.onProgress(ms, duration)
         } catch (e: Exception) {
         }
     }
@@ -285,51 +413,129 @@ class PlayerService : Service() {
     fun next() {
         if (queue.isEmpty()) return
         scrobbleCurrent(completed = false)
-        index = when (mode) {
-            MODE_SHUFFLE -> {
-                // 记录实际播放顺序，供上一首回溯
-                shuffleHistory.add(index)
-                randomIndex()
-            }
-            else -> (index + 1) % queue.size
+        if (order.isEmpty()) rebuildOrder(index)
+        if (mode == MODE_SHUFFLE) ensureOrderAhead(2)
+        if (orderPos + 1 < order.size) {
+            orderPos++
+            index = order[orderPos]
+        } else {
+            // 顺序/单曲循环模式：按队列顺序顺延
+            index = (index + 1) % queue.size
+            orderPos = order.indexOf(index).coerceAtLeast(0)
         }
+        saveSession()
         playCurrent()
     }
 
     fun prev() {
         if (queue.isEmpty()) return
         scrobbleCurrent(completed = false)
-        index = if (mode == MODE_SHUFFLE) {
-            // 随机模式：严格按实际播放顺序回溯；没有历史时退回队列上一首
-            var previous = -1
-            while (shuffleHistory.isNotEmpty()) {
-                val candidate = shuffleHistory.removeAt(shuffleHistory.size - 1)
-                if (candidate in queue.indices) {
-                    previous = candidate
-                    break
-                }
-            }
-            if (previous >= 0) previous else if (index - 1 < 0) queue.size - 1 else index - 1
+        if (order.isEmpty()) rebuildOrder(index)
+        if (orderPos > 0) {
+            orderPos--
+            index = order[orderPos]
         } else {
-            if (index - 1 < 0) queue.size - 1 else index - 1
+            index = if (index - 1 < 0) queue.size - 1 else index - 1
+            orderPos = order.indexOf(index).coerceAtLeast(0)
         }
+        saveSession()
         playCurrent()
     }
 
     fun cycleMode(): Int {
         mode = (mode + 1) % 3
         Prefs.playMode = mode
-        shuffleHistory.clear()
+        rebuildOrder(index)
         return mode
     }
 
     // ---------- 内部 ----------
 
-    private fun randomIndex(): Int {
-        if (queue.size <= 1) return 0
-        var r = index
-        while (r == index) r = (Math.random() * queue.size).toInt()
-        return r
+    // ---------- 会话持久化与保活 ----------
+
+    private fun saveSession() {
+        if (queue.isEmpty()) {
+            clearSession()
+            return
+        }
+        try {
+            val arr = JSONArray()
+            for (s in queue) arr.put(songJson(s))
+            val o = JSONObject()
+                .put("songs", arr)
+                .put("index", index)
+                .put("mode", mode)
+                .put("cached", preferCached)
+            Prefs.session = o.toString()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clearSession() {
+        Prefs.session = ""
+    }
+
+    /** 服务被回收后恢复上次队列；成功返回 true */
+    private fun restoreSession(): Boolean {
+        if (stoppedByUser) return false
+        val raw = Prefs.session
+        if (raw.isEmpty()) return false
+        return try {
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("songs") ?: return false
+            val songs = ArrayList<Song>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { songs.add(Parser.song(it)) }
+            }
+            if (songs.isEmpty()) return false
+            queue = songs
+            mode = o.optInt("mode", mode).coerceIn(MODE_ORDER, MODE_SHUFFLE)
+            Prefs.playMode = mode
+            preferCached = o.optBoolean("cached", false)
+            index = o.optInt("index", 0).coerceIn(0, songs.size - 1)
+            rebuildOrder(index)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun songJson(s: Song): JSONObject {
+        val o = JSONObject()
+            .put("id", s.id)
+            .put("name", s.name)
+            .put("artists", s.artists)
+            .put("artistId", s.artistId)
+            .put("album", s.album)
+            .put("albumId", s.albumId)
+            .put("duration", s.duration)
+            .put("cover", s.cover ?: "")
+            .put("fee", s.fee)
+            .put("offline", s.offline)
+        val ar = JSONArray()
+        for ((id, name) in s.artistList) ar.put(JSONArray().put(id).put(name))
+        o.put("artistList", ar)
+        return o
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiteMusic:Playback").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
     private fun playCurrent() {
@@ -346,7 +552,7 @@ class PlayerService : Service() {
             mp = null
             handler.post { try { old.release() } catch (_: Exception) {} }
         }
-        for (l in ArrayList(listeners)) l.onSongChanged(song)
+        for (l in listenerSnapshot()) l.onSongChanged(song)
         notifyState()
         sessionArt = null
         updateSessionMeta()
@@ -444,6 +650,7 @@ class PlayerService : Service() {
                     return@setOnPreparedListener
                 }
                 it.start()
+                acquireWakeLock()
                 // 进入本地历史记录（最近 50 首不重复）
                 currentSong?.let { song -> HistoryStore.record(song) }
                 duration = it.duration
@@ -485,7 +692,7 @@ class PlayerService : Service() {
     }
 
     private fun notifyState() {
-        for (l in ArrayList(listeners)) l.onPlayStateChanged(playing)
+        for (l in listenerSnapshot()) l.onPlayStateChanged(playing)
         updateSessionState()
         updateNotif()
     }

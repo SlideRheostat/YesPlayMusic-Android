@@ -33,6 +33,8 @@ data class Playlist(
     val localCover: Int = 0,
     /** 是否为本地历史记录歌单 */
     val history: Boolean = false,
+    /** 创建者用户 id（用于区分自建/收藏歌单） */
+    val creatorId: Long = 0L,
 )
 
 data class LyricLine(val time: Long, val text: String, val trans: String? = null, val roma: String? = null)
@@ -95,6 +97,7 @@ object Parser {
             playCount = o.optLong("playCount"),
             trackCount = o.optInt("trackCount", o.optInt("trackNumber", 0)),
             subscribed = o.optBoolean("subscribed", o.optBoolean("sub", false)),
+            creatorId = o.optJSONObject("creator")?.optLong("userId", 0) ?: 0L,
         )
     }
 

@@ -14,6 +14,7 @@
         android:id="@+id/cover"
         android:layout_width="48dp"
         android:layout_height="48dp"
+        android:background="?attr/colorSurfaceVariant"
         android:contentDescription="@null"
         android:scaleType="centerCrop"
         app:srcCompat="@drawable/ic_music_note"
@@ -61,5 +62,6 @@
         android:layout_height="48dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="@null"
-        app:srcCompat="@drawable/ic_heart" />
+        app:srcCompat="@drawable/ic_heart"
+        app:tint="?attr/colorOnSurfaceVariant" />
 </LinearLayout>

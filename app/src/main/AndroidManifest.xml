@@ -6,6 +6,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:name=".App"
@@ -56,10 +60,15 @@
             android:name=".ui.HistoryActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".ui.AboutActivity"
+            android:exported="false" />
+
         <service
             android:name=".player.PlayerService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
+            android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="false" />
 
         <!-- API 19/20 的耳机/蓝牙媒体按键（21+ 由 MediaSession 处理） -->
         <receiver

@@ -71,7 +71,9 @@ object ImageLoader {
 
     fun bitmap(url: String?, targetPx: Int, cb: (Bitmap?) -> Unit) {
         if (url.isNullOrEmpty()) { main.post { cb(null) }; return }
-        val sized = sizedUrl(url, targetPx)
+        // 接口返回的封面常是 http，统一升级为 https，避免明文流量被系统拦截
+        val safe = if (url.startsWith("http://")) "https://" + url.substring(7) else url
+        val sized = sizedUrl(safe, targetPx)
 
         val cached = cache.get(sized)
         if (cached != null) { main.post { cb(cached) }; return }

@@ -1,7 +1,14 @@
 package com.litemusic.ui
 
 import android.animation.ValueAnimator
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.text.InputType
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
@@ -9,7 +16,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.Interpolator
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.animation.PathInterpolatorCompat
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -35,6 +45,8 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     companion object {
         /** 歌词内存缓存（LRU，最多 50 首；线程安全），旋转屏幕/重进播放页免重复请求 */
         private val lyricCache = object : LruCache<Long, List<LyricLine>>(50) {}
+
+        private const val REQ_WRITE_STORAGE = 21
     }
 
     private lateinit var cover: ImageView
@@ -49,6 +61,8 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private lateinit var btnPlay: ImageButton
     private lateinit var btnMode: ImageButton
     private lateinit var btnLike: ImageButton
+    private lateinit var btnAdd: ImageButton
+    private lateinit var btnQueue: ImageButton
     private lateinit var btnTrans: TextView
 
     private var lyrics: List<LyricLine> = emptyList()
@@ -80,14 +94,20 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         btnPlay = findViewById(R.id.btn_play)
         btnMode = findViewById(R.id.btn_mode)
         btnLike = findViewById(R.id.btn_like)
+        btnAdd = findViewById(R.id.btn_add_to_playlist)
+        btnQueue = findViewById(R.id.btn_queue)
         btnTrans = findViewById(R.id.btn_trans_toggle)
 
         findViewById<ImageButton>(R.id.btn_back).setOnClickListener { finish() }
         btnPlay.setOnClickListener { PlayerService.instance?.togglePlay() }
         findViewById<ImageButton>(R.id.btn_prev).setOnClickListener { PlayerService.instance?.prev() }
         findViewById<ImageButton>(R.id.btn_next).setOnClickListener { PlayerService.instance?.next() }
-        // 点击封面切换歌词界面（仅竖屏）；歌词界面点空白处返回
+        // 点击封面切换歌词界面（仅竖屏）；长按下载封面
         cover.setOnClickListener { if (!isLand) toggleLyric() }
+        cover.setOnLongClickListener {
+            promptDownloadCover()
+            true
+        }
         btnTrans.setOnClickListener { onTransClick() }
         updateTransBtn()
         syncLyricVisibility()
@@ -101,6 +121,8 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             bounce(btnMode)
         }
         btnLike.setOnClickListener { toggleLike() }
+        btnAdd.setOnClickListener { showAddToPlaylist() }
+        btnQueue.setOnClickListener { showQueue() }
 
         // M3 进展指标 + 透明触摸层：拖动时实时预览进度与时间文案，松手后跳转播放位置
         seekTouch.setOnTouchListener { v, e ->
@@ -133,7 +155,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     override fun onStart() {
         super.onStart()
         applyPlayerWindow()
-        PlayerService.listeners.add(this)
+        PlayerService.addListener(this)
         val s = PlayerService.instance
         if (s == null) {
             finish()
@@ -145,8 +167,14 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         updateModeIcon(s.mode)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android 4.x 在弹窗/通知栏过后状态栏会重新出现，重新获得焦点时补一次全屏
+        if (hasFocus && Build.VERSION.SDK_INT < 21) applyPlayerWindow()
+    }
+
     override fun onStop() {
-        PlayerService.listeners.remove(this)
+        PlayerService.removeListener(this)
         super.onStop()
     }
 
@@ -157,13 +185,22 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (Prefs.playerFullscreen) {
-            controller.hide(WindowInsetsCompat.Type.statusBars())
+        val fullscreen = Prefs.playerFullscreen && isLand
+        if (Build.VERSION.SDK_INT < 21) {
+            // Android 4.x 没有 WindowInsetsController，需用 systemUiVisibility 隐藏状态栏
+            val flags = if (fullscreen) View.SYSTEM_UI_FLAG_FULLSCREEN else 0
+            if (window.decorView.systemUiVisibility != flags) {
+                window.decorView.systemUiVisibility = flags
+            }
         } else {
-            controller.show(WindowInsetsCompat.Type.statusBars())
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (fullscreen) {
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
         }
     }
 
@@ -338,7 +375,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         if (labels.size <= 1) return
 
         val current = modes.indexOf(Prefs.auxMode).coerceAtLeast(0)
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.trans_dialog_title)
             .setSingleChoiceItems(labels.toTypedArray(), current) { dialog, which ->
                 Prefs.auxMode = modes[which]
@@ -346,6 +383,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
                 dialog.dismiss()
             }
             .show()
+        ThemeAccent.applyDialog(dialog, this)
     }
 
     private fun applyTransFlags() {
@@ -400,6 +438,222 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             } else {
                 Toast.makeText(this, r.exceptionOrNull()?.message, Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    // ---------- 封面下载 ----------
+
+    private var pendingCoverSong: Song? = null
+
+    private fun promptDownloadCover() {
+        val song = PlayerService.instance?.currentSong ?: return
+        if (song.cover.isNullOrEmpty()) {
+            Toast.makeText(this, R.string.no_cover, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.download_cover)
+            .setMessage(R.string.download_cover_message)
+            .setPositiveButton(R.string.download) { _, _ -> startCoverDownload(song) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        ThemeAccent.applyDialog(dialog, this)
+    }
+
+    private fun startCoverDownload(song: Song) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingCoverSong = song
+            ActivityCompat.requestPermissions(
+                this, arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_WRITE_STORAGE
+            )
+            return
+        }
+        ImageLoader.bitmap(song.cover, 1200) { bmp ->
+            if (bmp == null) {
+                runOnUiThread {
+                    if (!isFinishing) {
+                        Toast.makeText(this, R.string.cover_save_failed, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return@bitmap
+            }
+            runOnUiThread { if (!isFinishing) saveCoverBitmap(bmp, song.id) }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_WRITE_STORAGE) {
+            val song = pendingCoverSong
+            pendingCoverSong = null
+            if (song != null && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startCoverDownload(song)
+            }
+        }
+    }
+
+    private fun saveCoverBitmap(bmp: Bitmap, songId: Long) {
+        Thread {
+            val name = "YesPlayMusic_${songId}_${System.currentTimeMillis()}.jpg"
+            var ok = false
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(
+                            MediaStore.Images.Media.RELATIVE_PATH,
+                            Environment.DIRECTORY_PICTURES + "/YesPlayMusic"
+                        )
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                    )
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+                        }
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                        ok = true
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = java.io.File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        "YesPlayMusic",
+                    )
+                    if (dir.exists() || dir.mkdirs()) {
+                        java.io.FileOutputStream(java.io.File(dir, name)).use {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+                        }
+                        ok = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            runOnUiThread {
+                if (!isFinishing) {
+                    Toast.makeText(
+                        this,
+                        if (ok) R.string.cover_saved else R.string.cover_save_failed,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    /** 播放列表面板：包含当前歌曲，按真实播放顺序展示，当前歌曲用主题色强调 */
+    private fun showQueue() {
+        val s = PlayerService.instance ?: return
+        val entries = s.queueWindow(1, 8)
+        if (entries.isEmpty()) return
+        val labels = entries.map { "${it.song.name} - ${it.song.artists}" }
+        val activeColor = ThemeAccent.primary(this)
+        val normalColor = com.google.android.material.color.MaterialColors.getColor(
+            btnQueue, com.google.android.material.R.attr.colorOnSurface, 0
+        )
+        val adapter = object : android.widget.ArrayAdapter<String>(
+            this, android.R.layout.simple_list_item_1, labels
+        ) {
+            override fun getView(
+                position: Int,
+                convertView: View?,
+                parent: android.view.ViewGroup,
+            ): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(if (entries[position].current) activeColor else normalColor)
+                return v
+            }
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.player_queue)
+            .setAdapter(adapter) { _, which ->
+                PlayerService.instance?.playAt(entries[which].index)
+            }
+            .show()
+    }
+
+    /** 加号：列出我的自建歌单，并支持先新建再把当前歌曲加入 */
+    private fun showAddToPlaylist() {
+        val song = PlayerService.instance?.currentSong ?: return
+        if (!Prefs.loggedIn) {
+            Toast.makeText(this, R.string.not_logged_in, Toast.LENGTH_SHORT).show()
+            return
+        }
+        Api.myCreatedPlaylists { r ->
+            if (isFinishing || isDestroyed) return@myCreatedPlaylists
+            if (r.isFailure) {
+                Toast.makeText(this, r.exceptionOrNull()?.message, Toast.LENGTH_SHORT).show()
+                return@myCreatedPlaylists
+            }
+            val list = r.getOrNull().orEmpty()
+            val labels = ArrayList<String>(list.size + 1)
+            labels.add(getString(R.string.playlist_create_new))
+            for (p in list) labels.add(p.name)
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.add_to_playlist)
+                .setItems(labels.toTypedArray()) { _, which ->
+                    if (which == 0) showCreatePlaylist(song)
+                    else addToPlaylist(list[which - 1].id, song)
+                }
+                .show()
+        }
+    }
+
+    private fun showCreatePlaylist(song: Song) {
+        val input = EditText(this).apply {
+            hint = getString(R.string.playlist_name_hint)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val container = android.widget.FrameLayout(this).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input, android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.playlist_create_new)
+            .setView(container)
+            .setPositiveButton(R.string.playlist_create) { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) {
+                    Toast.makeText(this, R.string.playlist_name_empty, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                Api.createPlaylist(name) { r ->
+                    if (isFinishing || isDestroyed) return@createPlaylist
+                    r.onSuccess { id -> addToPlaylist(id, song) }
+                        .onFailure {
+                            Toast.makeText(this, R.string.playlist_create_failed, Toast.LENGTH_SHORT).show()
+                        }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        ThemeAccent.applyDialog(dialog, this)
+    }
+
+    private fun addToPlaylist(pid: Long, song: Song) {
+        Api.addSongToPlaylist(pid, song.id) { r ->
+            if (isFinishing || isDestroyed) return@addSongToPlaylist
+            Toast.makeText(
+                this,
+                if (r.isSuccess) R.string.playlist_added else R.string.playlist_add_failed,
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 

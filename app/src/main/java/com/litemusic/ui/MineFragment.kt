@@ -2,17 +2,22 @@ package com.litemusic.ui
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -83,6 +88,8 @@ class MineFragment : Fragment() {
     private var tabCenters = FloatArray(0)
     private var tabActiveColor = 0
     private var tabInactiveColor = 0
+    /** 已写入的标签颜色，避免滚动时每帧重复 setTextColor 触发重绘 */
+    private val tabColorCache = HashMap<Int, Int>()
 
     // 横屏：四个分类页各自一个 RecyclerView，由 ViewPager2 承载
     private var pager: ViewPager2? = null
@@ -133,6 +140,72 @@ class MineFragment : Fragment() {
             recycler = view.findViewById(R.id.recycler)
             recycler.layoutManager = LinearLayoutManager(requireContext())
             recycler.adapter = MineAdapter()
+        }
+    }
+
+    /** 横屏歌单网格：自建与收藏之间的竖向分割线位置（收藏首项下标，-1 表示不画） */
+    private var playlistDividerPos = -1
+
+    private inner class PlaylistGroupDivider(context: android.content.Context) : RecyclerView.ItemDecoration() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val tv = android.util.TypedValue()
+            context.theme.resolveAttribute(
+                com.google.android.material.R.attr.colorOutlineVariant, tv, true
+            )
+            color = tv.data
+            strokeWidth = 1.5f * context.resources.displayMetrics.density
+        }
+
+        override fun onDraw(c: Canvas, parent: RecyclerView, state: RecyclerView.State) {
+            val pos = playlistDividerPos
+            if (pos <= 0) return
+            val vh = parent.findViewHolderForAdapterPosition(pos) ?: return
+            val child = vh.itemView
+            // 放在左右两个卡片缝隙的正中间
+            val prev = parent.findViewHolderForAdapterPosition(pos - 1)?.itemView
+            val x = if (prev != null && Math.abs(prev.top - child.top) < 2) {
+                (prev.right + child.left) / 2f
+            } else {
+                child.left - 4f * parent.resources.displayMetrics.density
+            }
+            c.drawLine(x, child.top.toFloat(), x, child.bottom.toFloat(), paint)
+        }
+    }
+
+    /** 竖屏：自建歌单左滑删除，露出红色垃圾桶 */
+    private fun attachPortraitSwipe() {
+        // 已移除滑动删除，保留长按删除
+    }
+
+    /** 自建歌单：未收藏、非历史、创建者是自己 */
+    private fun isMyPlaylist(p: Playlist): Boolean =
+        !p.history && !p.subscribed && p.creatorId > 0 && p.creatorId == Prefs.userId
+
+    private fun confirmDeletePlaylist(p: Playlist, onCancel: () -> Unit = {}) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.delete_playlist)
+            .setMessage(getString(R.string.delete_playlist_confirm, p.name))
+            .setPositiveButton(R.string.delete) { _, _ -> deletePlaylistDirect(p) }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> onCancel() }
+            .setOnCancelListener { onCancel() }
+            .show()
+    }
+
+    /** 长按进度走满后直接删除自建歌单 */
+    private fun deletePlaylistDirect(p: Playlist) {
+        Api.deletePlaylist(p.id) { r ->
+            if (!isAdded) return@deletePlaylist
+            if (r.isSuccess) {
+                playlists = playlists.filterNot { it.id == p.id }
+                Toast.makeText(requireContext(), R.string.deleted, Toast.LENGTH_SHORT).show()
+                rebuild()
+            } else {
+                Toast.makeText(
+                    requireContext(),
+                    r.exceptionOrNull()?.message ?: getString(R.string.delete_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
 
@@ -191,6 +264,7 @@ class MineFragment : Fragment() {
                     dragProgress = position + positionOffset
                     // 指示条与页面滚动完全同步，和底栏一致
                     moveIndicatorByPage(position, positionOffset)
+                    applyTabColorsProgress(position, positionOffset)
                     // 点按切页：前半程放大、后半程恢复
                     if (tapAnimating && !fakeDragging) {
                         val span = tapTo - tapFrom
@@ -209,7 +283,8 @@ class MineFragment : Fragment() {
                     if (suppressTabColors) return
                     if (currentTab != position) {
                         currentTab = position
-                        updateTabColors()
+                        // 滑动过程由 onPageScrolled 做渐变，停稳后再精确落色
+                        if (!transitionActive) updateTabColors()
                         if (position == TAB_RANKING && !rankLoaded) loadRanking()
                     }
                 }
@@ -223,9 +298,8 @@ class MineFragment : Fragment() {
         val bar = view.findViewById<View>(R.id.library_tabs)
         tabItems = view.findViewById(R.id.library_tab_items)
         tabIndicator = view.findViewById(R.id.library_tab_indicator)
-        tabActiveColor = MaterialColors.getColor(
-            bar, com.google.android.material.R.attr.colorPrimary, 0
-        )
+        tabActiveColor = ThemeAccent.primary(requireContext())
+        tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
         tabInactiveColor = MaterialColors.getColor(
             bar, com.google.android.material.R.attr.colorOnSurfaceVariant, 0
         )
@@ -341,7 +415,7 @@ class MineFragment : Fragment() {
         val fromOffset = rv.computeHorizontalScrollOffset()
         val toOffset = index * width
         val pages = abs(toOffset - fromOffset).toFloat() / width
-        val duration = (170f + 50f * pages).toLong().coerceIn(200L, 420L)
+        val duration = (260f + 70f * pages).toLong().coerceIn(300L, 640L)
         val startTime = SystemClock.uptimeMillis()
         val runner = object : Runnable {
             override fun run() {
@@ -373,11 +447,16 @@ class MineFragment : Fragment() {
 
     /** 切换收尾：复位指示条缩放，并补做切换期间积压的列表刷新 */
     private fun finishTransition() {
+        val wasTapAnimating = tapAnimating
         transitionActive = false
-        if (tapAnimating) {
+        if (wasTapAnimating) {
             tapAnimating = false
             tabIndicator?.animate()?.cancel()
             tabIndicator?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(150)?.start()
+        } else {
+            // 拖拽停稳后精确落色，避免停在渐变中间
+            currentTab = pager?.currentItem ?: currentTab
+            updateTabColors()
         }
         if (pendingRebuild) {
             pendingRebuild = false
@@ -395,10 +474,47 @@ class MineFragment : Fragment() {
 
     private fun applyTabColors(selected: Int) {
         val v = view ?: return
+        tabColorCache.clear()
         for (i in TAB_IDS.indices) {
-            v.findViewById<TextView>(TAB_IDS[i]).setTextColor(
-                if (i == selected) tabActiveColor else tabInactiveColor
-            )
+            val color = if (i == selected) tabActiveColor else tabInactiveColor
+            tabColorCache[i] = color
+            v.findViewById<TextView>(TAB_IDS[i]).setTextColor(color)
+        }
+    }
+
+    /**
+     * 滑动过程中的标签渐变：指示条前端碰到标签边界时开始，
+     * 中心到达标签中心时完全点亮；点击动画只处理起点与终点。
+     */
+    private fun applyTabColorsProgress(position: Int, offset: Float) {
+        val items = tabItems ?: return
+        val indicator = tabIndicator ?: return
+        if (items.childCount < TAB_COUNT || tabCenters.size < TAB_COUNT || indicator.width == 0) return
+        val from = position.coerceIn(0, TAB_COUNT - 1)
+        val to = (from + 1).coerceAtMost(TAB_COUNT - 1)
+        val center = tabCenters[from] + (tabCenters[to] - tabCenters[from]) * offset
+        val half = indicator.width / 2f
+
+        val first: Int
+        val second: Int
+        if (tapAnimating) {
+            first = tapFrom.roundToInt().coerceIn(0, TAB_COUNT - 1)
+            second = tapTo.roundToInt().coerceIn(0, TAB_COUNT - 1)
+        } else {
+            first = from
+            second = to
+        }
+
+        for (i in 0 until items.childCount) {
+            val tv = items.getChildAt(i) as? TextView ?: continue
+            val amount = if (i == first || i == second) TabStrip.activation(tabCenters, center, i, half) else 0f
+            val eased = amount * amount * (3f - 2f * amount)
+            val color = TabStrip.blend(tabInactiveColor, tabActiveColor, eased)
+            // 颜色未变化时不重复设置，降低滑动期间的重绘压力
+            if (tabColorCache[i] != color) {
+                tabColorCache[i] = color
+                tv.setTextColor(color)
+            }
         }
     }
 
@@ -567,18 +683,16 @@ class MineFragment : Fragment() {
     private fun bindLandscapeHeader() {
         val v = view ?: return
         val loggedIn = Prefs.loggedIn
-        val avatar = v.findViewById<ImageView>(R.id.avatar)
         val nickname = v.findViewById<TextView>(R.id.nickname)
         val sub = v.findViewById<TextView>(R.id.sub)
         val settings = v.findViewById<ImageButton>(R.id.btn_settings)
+        // 横屏不显示问候主标题，仅保留“用户名 的音乐库”
+        nickname.visibility = View.GONE
         if (loggedIn) {
-            nickname.text = Prefs.nickname.ifEmpty { getString(R.string.user_default) }
-            sub.text = if (Prefs.vipType > 0) getString(R.string.vip_member) else getString(R.string.my_library)
-            ImageLoader.load(avatar, Prefs.avatar, 160)
+            val name = Prefs.nickname.ifEmpty { getString(R.string.user_default) }
+            sub.text = "$name 的音乐库"
         } else {
-            nickname.text = getString(R.string.login)
             sub.text = getString(R.string.login_tip)
-            avatar.setImageResource(R.drawable.ic_person)
         }
         v.findViewById<View>(R.id.header_root).setOnClickListener {
             startActivity(
@@ -627,6 +741,12 @@ class MineFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        // 自定义主题色变化后重新着色分类条
+        if (tabItems != null) {
+            tabActiveColor = ThemeAccent.primary(requireContext())
+            tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
+            updateTabColors()
+        }
         refresh()
     }
 
@@ -866,12 +986,17 @@ class MineFragment : Fragment() {
         rows.add(Row(TYPE_HEADER))
         when (portraitSection) {
             SECTION_PLAYLIST -> {
-                for (p in playlists) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
+                val created = playlists.filter { isMyPlaylist(it) }
+                val subscribed = playlists.filterNot { isMyPlaylist(it) }
+                for (p in created) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
+                if (created.isNotEmpty() && subscribed.isNotEmpty()) rows.add(Row(TYPE_DIVIDER))
+                for (p in subscribed) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
                 if (playlists.isEmpty()) {
                     rows.add(Row(TYPE_HINT, title = if (playlistsFailed) getString(R.string.load_failed) else getString(R.string.no_playlists)))
                 }
                 // 历史记录固定放在歌单最后
                 rows.add(Row(TYPE_ITEM, item = HistoryStore.playlist(requireContext()), section = SECTION_PLAYLIST))
+                rows.add(Row(TYPE_NEW_PLAYLIST))
             }
             SECTION_ALBUM -> {
                 for (a in albums) rows.add(Row(TYPE_ITEM, item = a, section = SECTION_ALBUM))
@@ -891,13 +1016,19 @@ class MineFragment : Fragment() {
     }
 
     private fun buildPlaylistRows(): List<Row> {
-        val rows = ArrayList<Row>(playlists.size + 2)
-        for (p in playlists) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
-        if (rows.isEmpty()) {
+        val rows = ArrayList<Row>(playlists.size + 3)
+        val created = playlists.filter { isMyPlaylist(it) }
+        val subscribed = playlists.filterNot { isMyPlaylist(it) }
+        playlistDividerPos =
+            if (created.isNotEmpty() && subscribed.isNotEmpty()) created.size else -1
+        for (p in created) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
+        for (p in subscribed) rows.add(Row(TYPE_ITEM, item = p, section = SECTION_PLAYLIST))
+        if (playlists.isEmpty()) {
             rows.add(Row(TYPE_HINT, title = if (playlistsFailed) getString(R.string.load_failed) else getString(R.string.no_playlists)))
         }
         // 历史记录固定放在歌单最后
         rows.add(Row(TYPE_ITEM, item = HistoryStore.playlist(requireContext()), section = SECTION_PLAYLIST))
+        rows.add(Row(TYPE_NEW_PLAYLIST))
         return rows
     }
 
@@ -963,6 +1094,10 @@ class MineFragment : Fragment() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             rv.clipToPadding = false
+            // 固定尺寸 + 关闭条目动画，降低跨页滚动时的布局开销
+            rv.setHasFixedSize(true)
+            rv.itemAnimator = null
+            rv.setItemViewCacheSize(16)
             val density = parent.resources.displayMetrics.density
             rv.setPadding(0, (8 * density).toInt(), 0, (96 * density).toInt())
             val page = pageAdapterFor(viewType)
@@ -975,6 +1110,7 @@ class MineFragment : Fragment() {
                             if (page?.rows?.getOrNull(position)?.type == TYPE_ITEM) 1 else landColumns
                     }
                 }
+                if (viewType == TAB_PLAYLISTS) rv.addItemDecoration(PlaylistGroupDivider(parent.context))
             }
             rv.adapter = page
             return PageVH(rv)
@@ -1005,6 +1141,9 @@ class MineFragment : Fragment() {
                 TYPE_HINT -> HintVH(inf.inflate(R.layout.item_hint, parent, false) as TextView)
                 TYPE_RANK_FILTER -> RankFilterVH(inf.inflate(R.layout.item_rank_filter, parent, false))
                 TYPE_RANK -> RankVH(inf.inflate(R.layout.item_rank, parent, false))
+                TYPE_DIVIDER -> DividerVH(inf.inflate(R.layout.item_divider, parent, false))
+                TYPE_DIVIDER_VERTICAL -> DividerVH(inf.inflate(R.layout.item_divider_vertical, parent, false))
+                TYPE_NEW_PLAYLIST -> NewPlaylistVH(inf.inflate(R.layout.item_new_playlist, parent, false))
                 else -> CollectionCardVH(inf.inflate(R.layout.item_playlist, parent, false))
             }
         }
@@ -1025,6 +1164,7 @@ class MineFragment : Fragment() {
                 }
                 is RankFilterVH -> bindRankFilter(h)
                 is RankVH -> bindRankRow(h, row)
+                is NewPlaylistVH -> bindNewPlaylist(h)
                 is CollectionCardVH -> bindCollectionCard(h, row)
             }
         }
@@ -1042,6 +1182,8 @@ class MineFragment : Fragment() {
                 TYPE_HINT -> HintVH(inf.inflate(R.layout.item_hint, parent, false) as TextView)
                 TYPE_RANK_FILTER -> RankFilterVH(inf.inflate(R.layout.item_rank_filter, parent, false))
                 TYPE_RANK -> RankVH(inf.inflate(R.layout.item_rank, parent, false))
+                TYPE_DIVIDER -> DividerVH(inf.inflate(R.layout.item_divider, parent, false))
+                TYPE_NEW_PLAYLIST -> NewPlaylistVH(inf.inflate(R.layout.item_new_playlist, parent, false))
                 else -> RowVH(inf.inflate(R.layout.item_song, parent, false))
             }
         }
@@ -1057,12 +1199,18 @@ class MineFragment : Fragment() {
                 }
                 is RankFilterVH -> bindRankFilter(h)
                 is RankVH -> bindRankRow(h, row)
+                is NewPlaylistVH -> bindNewPlaylist(h)
                 is RowVH -> bindItem(h, row)
             }
         }
     }
 
     private class HintVH(val text: android.widget.TextView) : RecyclerView.ViewHolder(text)
+    private class DividerVH(v: View) : RecyclerView.ViewHolder(v)
+    private class NewPlaylistVH(v: View) : RecyclerView.ViewHolder(v) {
+        val button: com.google.android.material.button.MaterialButton =
+            v.findViewById(R.id.btn_new_playlist)
+    }
 
     // ---------- 竖屏头部 ----------
 
@@ -1078,17 +1226,22 @@ class MineFragment : Fragment() {
             h.avatar.setImageResource(R.drawable.ic_person)
         }
         h.favoritesRow.visibility = if (loggedIn) View.VISIBLE else View.GONE
-        h.favCount.text = if (loggedIn) "${LikedStore.size()}" else ""
+        h.favCount.text = if (loggedIn) getString(R.string.track_count, LikedStore.size()) else ""
         // 用第一首喜欢歌曲的封面替代原来的心形符号
         val favCover = if (loggedIn) likedSongs.firstOrNull()?.cover else null
-        if (favCover != null) ImageLoader.load(h.favCover, favCover, 120)
+        if (favCover != null) ImageLoader.load(h.favCover, favCover, 600)
         else h.favCover.setImageDrawable(null)
         h.favoritesRow.setOnClickListener {
+            if (loggedIn) openLiked() else startActivity(Intent(requireContext(), LoginActivity::class.java))
+        }
+        h.favPlay.setOnClickListener {
             if (loggedIn) openLiked() else startActivity(Intent(requireContext(), LoginActivity::class.java))
         }
         h.settingsRow.setOnClickListener { startActivity(Intent(requireContext(), SettingsActivity::class.java)) }
         h.sectionButton.text = sectionLabel(portraitSection)
         h.sectionButton.setOnClickListener { showSectionDialog() }
+        // 头部由列表绑定后才创建，需在此补应用主题色，否则冷启动时分类按钮保持默认色
+        ThemeAccent.apply(h.itemView, requireContext())
     }
 
     /** 竖屏音乐库分类名称，与横屏分类条保持一致 */
@@ -1113,7 +1266,7 @@ class MineFragment : Fragment() {
             SECTION_RANKING -> 3
             else -> 0
         }
-        MaterialAlertDialogBuilder(requireContext())
+        val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.my_library)
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 dialog.dismiss()
@@ -1127,18 +1280,62 @@ class MineFragment : Fragment() {
                 rebuild()
             }
             .show()
+        ThemeAccent.applyDialog(dialog, requireContext())
+    }
+
+    /** 我的音乐库 → 歌单页底部：新建歌单 */
+    private fun showCreatePlaylist() {
+        if (!Prefs.loggedIn) {
+            Toast.makeText(requireContext(), R.string.not_logged_in, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val density = resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val input = EditText(requireContext()).apply {
+            hint = getString(R.string.playlist_name_hint)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val container = android.widget.FrameLayout(requireContext()).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input, android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.playlist_create_new)
+            .setView(container)
+            .setPositiveButton(R.string.playlist_create) { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) {
+                    Toast.makeText(
+                        requireContext(), R.string.playlist_name_empty, Toast.LENGTH_SHORT
+                    ).show()
+                    return@setPositiveButton
+                }
+                Api.createPlaylist(name) { r ->
+                    if (!isAdded) return@createPlaylist
+                    r.onSuccess {
+                        Toast.makeText(
+                            requireContext(), R.string.playlist_created, Toast.LENGTH_SHORT
+                        ).show()
+                        refresh()
+                    }.onFailure {
+                        Toast.makeText(
+                            requireContext(),
+                            it.message ?: getString(R.string.playlist_create_failed),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        ThemeAccent.applyDialog(dialog, requireContext())
     }
 
     private fun openLiked() {
-        if (likedId > 0) {
-            startActivity(
-                PlaylistActivity.launch(
-                    requireContext(), likedId, getString(R.string.my_favorites), hideSub = true
-                )
-            )
-        } else {
-            startActivity(PlaylistActivity.liked(requireContext()))
-        }
+        // 始终按「我喜欢的音乐」类型打开，右侧才会显示歌曲时长而不是红心
+        startActivity(PlaylistActivity.liked(requireContext(), likedId))
     }
 
     // ---------- 分区 ----------
@@ -1201,6 +1398,16 @@ class MineFragment : Fragment() {
                 else PlaylistActivity.launch(ctx, p.id, p.name))
             }
         }
+        // 竖屏：长按自建歌单，进度条走满删除
+        if (row.section == SECTION_PLAYLIST && isMyPlaylist(p)) {
+            LongPressDelete.attach(
+                h.itemView,
+                getString(R.string.long_press_remove_playlist, p.name),
+            ) { deletePlaylistDirect(p) }
+        } else {
+            h.itemView.setOnTouchListener(null)
+            h.itemView.setOnLongClickListener(null)
+        }
     }
 
     /** 本地封面（历史记录）直接显示资源，网络封面走图片缓存 */
@@ -1239,12 +1446,29 @@ class MineFragment : Fragment() {
                 else -> startActivity(PlaylistActivity.launch(ctx, p.id, p.name))
             }
         }
+        // 横屏：长按自建歌单，进度条走满删除
+        if (row.section == SECTION_PLAYLIST && isMyPlaylist(p)) {
+            LongPressDelete.attach(
+                h.itemView,
+                getString(R.string.long_press_remove_playlist, p.name),
+            ) { deletePlaylistDirect(p) }
+        } else {
+            h.itemView.setOnTouchListener(null)
+            h.itemView.setOnLongClickListener(null)
+        }
     }
 
     // ---------- 听歌排行 ----------
 
+    private fun bindNewPlaylist(h: NewPlaylistVH) {
+        h.button.setOnClickListener { showCreatePlaylist() }
+        ThemeAccent.apply(h.itemView, requireContext())
+    }
+
     private fun bindRankFilter(h: RankFilterVH) {
         h.group.check(if (rankMode == RANK_WEEK) R.id.btn_week else R.id.btn_all)
+        // 该行在主题着色之后才创建，补一次着色，让选中态跟随自定义主题色
+        ThemeAccent.apply(h.itemView, requireContext())
         h.week.setOnClickListener {
             if (rankMode != RANK_WEEK) {
                 rankMode = RANK_WEEK
@@ -1282,9 +1506,10 @@ class MineFragment : Fragment() {
         val nickname: TextView = v.findViewById(R.id.nickname)
         val sub: TextView = v.findViewById(R.id.sub)
         val action: MaterialButton = v.findViewById(R.id.btn_action)
-        val favoritesRow: LinearLayout = v.findViewById(R.id.row_favorites)
+        val favoritesRow: View = v.findViewById(R.id.row_favorites)
         val favCover: ImageView = v.findViewById(R.id.fav_cover)
         val favCount: TextView = v.findViewById(R.id.fav_count)
+        val favPlay: ImageButton = v.findViewById(R.id.fav_play)
         val settingsRow: View = v.findViewById(R.id.row_settings)
         val sectionButton: MaterialButton = v.findViewById(R.id.btn_library_section)
     }
@@ -1371,6 +1596,9 @@ class MineFragment : Fragment() {
         const val TYPE_HINT = 3
         const val TYPE_RANK_FILTER = 4
         const val TYPE_RANK = 5
+        const val TYPE_DIVIDER = 6
+        const val TYPE_DIVIDER_VERTICAL = 7
+        const val TYPE_NEW_PLAYLIST = 8
 
         const val SECTION_PLAYLIST = 1
         const val SECTION_ALBUM = 2

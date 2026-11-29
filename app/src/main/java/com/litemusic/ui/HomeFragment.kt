@@ -1,7 +1,13 @@
 package com.litemusic.ui
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
@@ -15,6 +21,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.widget.ImageViewCompat
 import androidx.core.widget.TextViewCompat
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.GridLayoutManager
@@ -34,6 +41,7 @@ import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -84,6 +92,8 @@ class HomeFragment : Fragment() {
     private var tabCenters = FloatArray(0)
     private var tabActiveColor = 0
     private var tabInactiveColor = 0
+    /** 已写入的标签颜色，避免滚动时每帧重复 setTextColor 触发重绘 */
+    private val tabColorCache = HashMap<Int, Int>()
     private var currentTab = 0
     private var dragProgress = 0f
     private var fakeDragging = false
@@ -106,10 +116,15 @@ class HomeFragment : Fragment() {
     private var dailySongs: List<Song> = emptyList()
 
     // ---- 私人FM ----
-    private var fmSongs: List<Song> = emptyList()
+    private var fmSongs: MutableList<Song> = mutableListOf()
     private var fmIndex = 0
     private var fmLoading = false
     private var header: HeaderVH? = null
+
+    // 私人FM 卡片背景：从封面智能取色（按 URL 缓存，避免暂停/切页重复计算）
+    private val fmColorCache = HashMap<String, Int>()
+    private var fmColorValue = 0
+    private var fmColorAnimator: ValueAnimator? = null
 
     private val isLandscape: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -122,6 +137,8 @@ class HomeFragment : Fragment() {
             if (i >= 0) {
                 fmIndex = i
                 refreshFm()
+                // 临近队尾时追加推荐，避免播放列表只有几首时来回循环
+                if (i >= fmSongs.size - 2) appendFm()
             }
         }
 
@@ -138,15 +155,27 @@ class HomeFragment : Fragment() {
         val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         spanCount = (widthDp / 180).toInt().coerceAtLeast(2)
         if (isLandscape) setupLandscape(view) else setupPortrait(view)
-        PlayerService.listeners.add(playerListener)
+        PlayerService.addListener(playerListener)
         loadDaily()
         if (Prefs.loggedIn) loadFm()
     }
 
-    override fun onDestroyView() {
-        PlayerService.listeners.remove(playerListener)
+    override fun onResume() {
+        super.onResume()
+        // 自定义主题色变化后重新着色分类条
+        if (tabItems != null) {
+            tabActiveColor = ThemeAccent.primary(requireContext())
+            tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
+            applyTabColors(currentTab)
+        }
+    }
+
+    override fun onDestroyView() {        PlayerService.removeListener(playerListener)
         appBarOffsetListener?.let { appBar?.removeOnOffsetChangedListener(it) }
         appBarOffsetListener = null
+        fmColorAnimator?.cancel()
+        fmColorAnimator = null
+        fmColorValue = 0
         pendingScrollIndex = -1
         header = null
         recycler = null
@@ -213,7 +242,7 @@ class HomeFragment : Fragment() {
     /** 竖屏：分类按钮弹出单选框 */
     private fun showCategoryDialog() {
         val labels = categories.map { getString(it.label) }.toTypedArray()
-        MaterialAlertDialogBuilder(requireContext())
+        val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.discover)
             .setSingleChoiceItems(labels, activeCat) { dialog, which ->
                 dialog.dismiss()
@@ -227,6 +256,7 @@ class HomeFragment : Fragment() {
                 loadPortrait()
             }
             .show()
+        ThemeAccent.applyDialog(dialog, requireContext())
     }
 
     private fun updateCategoryButton() {
@@ -289,11 +319,14 @@ class HomeFragment : Fragment() {
         pager = p
         p.orientation = ViewPager2.ORIENTATION_HORIZONTAL
         p.isUserInputEnabled = false
+        // 预建左右相邻页，跨页切换时减少即时创建开销
+        p.offscreenPageLimit = 1
         p.adapter = CatPagerAdapter()
         p.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageScrolled(position: Int, positionOffset: Float, positionOffsetPixels: Int) {
                 dragProgress = position + positionOffset
                 moveIndicatorByPage(position, positionOffset)
+                applyTabColorsProgress(position, positionOffset)
                 if (tapAnimating) {
                     val span = tapTo - tapFrom
                     if (span != 0f) {
@@ -308,6 +341,7 @@ class HomeFragment : Fragment() {
 
             override fun onPageSelected(position: Int) {
                 currentTab = position
+                // 切换动画期间不取数，避免途经页触发网络请求与列表重建
                 if (!transitionActive) applyTabColors(position)
             }
 
@@ -319,7 +353,9 @@ class HomeFragment : Fragment() {
         val bar = view.findViewById<View>(R.id.home_tabs)
         tabItems = view.findViewById(R.id.home_tab_items)
         tabIndicator = view.findViewById(R.id.home_tab_indicator)
-        tabActiveColor = MaterialColors.getColor(bar, com.google.android.material.R.attr.colorPrimary, 0)
+        tabActiveColor = ThemeAccent.primary(requireContext())
+        // 分类条下划线跟随自定义主题色（XML 中为默认主色）
+        tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
         tabInactiveColor =
             MaterialColors.getColor(bar, com.google.android.material.R.attr.colorOnSurfaceVariant, 0)
         buildTabs()
@@ -362,10 +398,49 @@ class HomeFragment : Fragment() {
 
     private fun applyTabColors(selected: Int) {
         val items = tabItems ?: return
+        tabColorCache.clear()
         for (i in 0 until items.childCount) {
-            (items.getChildAt(i) as? TextView)?.setTextColor(
-                if (i == selected) tabActiveColor else tabInactiveColor
-            )
+            val color = if (i == selected) tabActiveColor else tabInactiveColor
+            tabColorCache[i] = color
+            (items.getChildAt(i) as? TextView)?.setTextColor(color)
+        }
+    }
+
+    /**
+     * 滑动过程中的标签渐变：
+     * - 指示条前端碰到标签边界时开始着色
+     * - 指示条中心到达标签中心时完全点亮
+     * - 点击动画只处理起点与终点，途经标签保持未点亮
+     */
+    private fun applyTabColorsProgress(position: Int, offset: Float) {
+        val items = tabItems ?: return
+        val indicator = tabIndicator ?: return
+        if (items.childCount < catCount || tabCenters.size < catCount || indicator.width == 0) return
+        val from = position.coerceIn(0, catCount - 1)
+        val to = (from + 1).coerceAtMost(catCount - 1)
+        val center = tabCenters[from] + (tabCenters[to] - tabCenters[from]) * offset
+        val half = indicator.width / 2f
+
+        val first: Int
+        val second: Int
+        if (tapAnimating) {
+            first = tapFrom.roundToInt().coerceIn(0, catCount - 1)
+            second = tapTo.roundToInt().coerceIn(0, catCount - 1)
+        } else {
+            first = from
+            second = to
+        }
+
+        for (i in 0 until items.childCount) {
+            val tv = items.getChildAt(i) as? TextView ?: continue
+            val amount = if (i == first || i == second) TabStrip.activation(tabCenters, center, i, half) else 0f
+            val eased = amount * amount * (3f - 2f * amount)
+            val color = TabStrip.blend(tabInactiveColor, tabActiveColor, eased)
+            // 颜色未变化时不重复设置，降低滑动期间的重绘压力
+            if (tabColorCache[i] != color) {
+                tabColorCache[i] = color
+                tv.setTextColor(color)
+            }
         }
     }
 
@@ -438,7 +513,7 @@ class HomeFragment : Fragment() {
         val fromOffset = rv.computeHorizontalScrollOffset()
         val toOffset = index * width
         val pages = abs(toOffset - fromOffset).toFloat() / width
-        val duration = (170f + 50f * pages).toLong().coerceIn(200L, 420L)
+        val duration = (260f + 70f * pages).toLong().coerceIn(300L, 640L)
         val startTime = SystemClock.uptimeMillis()
         val runner = object : Runnable {
             override fun run() {
@@ -468,6 +543,15 @@ class HomeFragment : Fragment() {
         }
         currentTab = pager?.currentItem ?: currentTab
         applyTabColors(currentTab)
+        // 动画停稳后再加载当前页，并延迟预取下相邻页
+        val p = pager
+        pageAdapters[currentTab]?.ensureLoaded()
+        p?.postDelayed({
+            if (!isAdded || pager !== p) return@postDelayed
+            val cur = p.currentItem
+            pageAdapters[cur - 1]?.ensureLoaded()
+            pageAdapters[cur + 1]?.ensureLoaded()
+        }, 250)
     }
 
     /** 分类条横向拖动：fakeDrag 让内容页跟手滚动 */
@@ -593,6 +677,10 @@ class HomeFragment : Fragment() {
                 layoutManager = GridLayoutManager(requireContext(), spanCount)
                 clipToPadding = false
                 setPadding(0, dp(8), 0, dp(96))
+                // 固定尺寸 + 关闭条目动画，降低跨页滚动时的布局开销
+                setHasFixedSize(true)
+                itemAnimator = null
+                setItemViewCacheSize(16)
                 // ViewPager2 要求页面铺满整页
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -606,7 +694,10 @@ class HomeFragment : Fragment() {
             val rv = holder.itemView as RecyclerView
             val adapter = pageAdapters.getOrPut(position) { CatPageAdapter(position) }
             if (rv.adapter !== adapter) rv.adapter = adapter
-            adapter.ensureLoaded()
+            // 静止状态下预取当前页与相邻页；跨多页动画的途经页保持空白，停稳后再加载
+            if (!transitionActive && abs(position - (pager?.currentItem ?: 0)) <= 1) {
+                adapter.ensureLoaded()
+            }
         }
     }
 
@@ -703,6 +794,8 @@ class HomeFragment : Fragment() {
                     else -> { b.text = getString(R.string.load_more); b.isEnabled = true }
                 }
                 b.setOnClickListener { loadMore() }
+                // 列表项在主题着色之后才创建，这里补一次，避免“加载更多”保持默认色
+                ThemeAccent.apply(h.itemView, requireContext())
             } else if (h is PlaylistVH) {
                 val p = items[pos]
                 h.name.text = p.name
@@ -752,6 +845,8 @@ class HomeFragment : Fragment() {
                     else -> { b.text = getString(R.string.load_more); b.isEnabled = true }
                 }
                 b.setOnClickListener { loadMorePortrait() }
+                // 列表项在主题着色之后才创建，这里补一次，避免“加载更多”保持默认色
+                ThemeAccent.apply(h.itemView, requireContext())
             } else if (h is PlaylistVH) {
                 val p = playlists[pos - 1]
                 h.name.text = p.name
@@ -801,6 +896,11 @@ class HomeFragment : Fragment() {
             height = coverSize
         }
 
+        // 首次绑定初始化兜底色；重复绑定（如每日推荐封面刷新）不打断取色动画
+        if (fmColorValue == 0) fmColorValue = fallbackFmBg(h)
+        applyFmGradient(h, fmColorValue)
+        if (h.fmCover.tag == null) h.fmCover.tag = ""
+
         ImageLoader.load(h.dailyCover, dailyCoverUrl, 600)
         h.cardDaily.setOnClickListener {
             if (!Prefs.loggedIn) needLogin() else startActivity(PlaylistActivity.daily(requireContext()))
@@ -815,6 +915,8 @@ class HomeFragment : Fragment() {
         h.categoryButton.setOnClickListener { showCategoryDialog() }
         updateCategoryButton()
         refreshFm()
+        // 头部在数据返回后才创建，需在此补应用主题色，否则冷启动时分类按钮保持默认色
+        ThemeAccent.apply(h.itemView, requireContext())
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -825,12 +927,14 @@ class HomeFragment : Fragment() {
         val dailyCover: ImageView = v.findViewById(R.id.daily_cover)
         val dailyPlay: ImageButton = v.findViewById(R.id.daily_play)
         val cardFm: MaterialCardView = v.findViewById(R.id.card_fm)
+        val fmGradient: View = v.findViewById(R.id.fm_gradient)
         val fmCover: ImageView = v.findViewById(R.id.fm_cover)
         val fmTitle: TextView = v.findViewById(R.id.fm_title)
         val fmArtist: TextView = v.findViewById(R.id.fm_artist)
         val fmPlay: ImageButton = v.findViewById(R.id.fm_play)
         val fmNext: ImageButton = v.findViewById(R.id.fm_next)
         val fmDislike: ImageButton = v.findViewById(R.id.fm_dislike)
+        val fmLabel: TextView = v.findViewById(R.id.fm_label)
         val categoryButton: MaterialButton = v.findViewById(R.id.category_button)
     }
 
@@ -891,10 +995,28 @@ class HomeFragment : Fragment() {
             if (!isAdded) return@personalFm
             val list = r.getOrNull() ?: return@personalFm
             if (list.isEmpty()) return@personalFm
-            fmSongs = list
+            fmSongs = list.toMutableList()
             fmIndex = 0
             refreshFm()
             then?.invoke()
+        }
+    }
+
+    /**
+     * 追加下一批私人FM：直接 addAll 到播放服务持有的同一列表实例，
+     * 正在播放的队列会自然延长，连续播放时不会只在首批几首歌之间循环。
+     */
+    private fun appendFm() {
+        if (fmLoading || !Prefs.loggedIn) return
+        fmLoading = true
+        Api.personalFm { r ->
+            fmLoading = false
+            if (!isAdded) return@personalFm
+            val list = r.getOrNull() ?: return@personalFm
+            if (list.isEmpty()) return@personalFm
+            val existing = fmSongs.mapTo(HashSet()) { it.id }
+            val fresh = list.filterNot { existing.contains(it.id) }
+            if (fresh.isNotEmpty()) fmSongs.addAll(fresh)
         }
     }
 
@@ -964,9 +1086,177 @@ class HomeFragment : Fragment() {
         val song = fmNow
         h.fmTitle.text = song?.name ?: getString(R.string.personal_fm)
         h.fmArtist.text = song?.artists ?: ""
-        ImageLoader.load(h.fmCover, song?.cover, 240)
         h.fmPlay.setImageResource(if (fmPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+        bindFmCover(h, song?.cover)
     }
+
+    /** 同一张封面只加载一次；加载完成后同时设置图片与卡片背景色 */
+    private fun bindFmCover(h: HeaderVH, url: String?) {
+        val key = url ?: ""
+        if (h.fmCover.tag == key) return
+        h.fmCover.tag = key
+        h.fmCover.setImageDrawable(null)
+        if (url.isNullOrEmpty()) {
+            applyFmColors(h, fallbackFmBg(h), whiteText = false)
+            return
+        }
+        ImageLoader.bitmap(url, 240) { bmp ->
+            if (!isAdded || header !== h || h.fmCover.tag != key) return@bitmap
+            if (bmp != null) h.fmCover.setImageBitmap(bmp)
+            applyFmPalette(h, key, bmp)
+        }
+    }
+
+    private fun applyFmPalette(h: HeaderVH, url: String, bmp: Bitmap?) {
+        fmColorCache[url]?.let {
+            applyFmColors(h, it, whiteText = true)
+            return
+        }
+        val color = bmp?.let { extractFmColor(it) }
+        if (color == null) {
+            applyFmColors(h, fallbackFmBg(h), whiteText = false)
+            return
+        }
+        if (fmColorCache.size > 64) fmColorCache.clear()
+        fmColorCache[url] = color
+        applyFmColors(h, color, whiteText = true)
+    }
+
+    private fun applyFmColors(h: HeaderVH, background: Int, whiteText: Boolean) {
+        val fg = if (whiteText) Color.WHITE else fallbackFmFg(h)
+        h.fmTitle.setTextColor(fg)
+        h.fmArtist.setTextColor(fg)
+        h.fmArtist.alpha = if (whiteText) 0.85f else 0.7f
+        h.fmLabel.setTextColor(fg)
+        val tint = ColorStateList.valueOf(fg)
+        ImageViewCompat.setImageTintList(h.fmDislike, tint)
+        ImageViewCompat.setImageTintList(h.fmPlay, tint)
+        ImageViewCompat.setImageTintList(h.fmNext, tint)
+        animateFmBackground(h, background)
+    }
+
+    private fun animateFmBackground(h: HeaderVH, target: Int) {
+        fmColorAnimator?.cancel()
+        val from = fmColorValue
+        if (from == 0 || from == target) {
+            fmColorValue = target
+            applyFmGradient(h, target)
+            return
+        }
+        val anim = ValueAnimator.ofObject(ArgbEvaluator(), from, target)
+        anim.duration = 280L
+        anim.addUpdateListener {
+            val c = it.animatedValue as Int
+            fmColorValue = c
+            applyFmGradient(h, c)
+        }
+        fmColorAnimator = anim
+        anim.start()
+    }
+
+    /** 左上偏亮、右下偏暗的轻微渐变，圆角与卡片一致 */
+    private fun applyFmGradient(h: HeaderVH, base: Int) {
+        val gd = h.fmGradient.background as? GradientDrawable ?: GradientDrawable()
+        gd.orientation = GradientDrawable.Orientation.TL_BR
+        gd.cornerRadius = dp(16).toFloat()
+        gd.colors = intArrayOf(
+            TabStrip.blend(base, Color.WHITE, 0.18f),
+            TabStrip.blend(base, Color.BLACK, 0.16f),
+        )
+        h.fmGradient.background = gd
+    }
+
+    /** 从封面提取主色：按色相分桶，综合面积与饱和度；再调整明度保证白字可读 */
+    private fun extractFmColor(src: Bitmap): Int? {
+        if (src.width <= 0 || src.height <= 0) return null
+        val scaled = Bitmap.createScaledBitmap(src, 32, 32, false)
+        val pixels = IntArray(32 * 32)
+        scaled.getPixels(pixels, 0, 32, 0, 0, 32, 32)
+        if (scaled !== src) scaled.recycle()
+
+        val counts = HashMap<Int, Int>()
+        val satSum = HashMap<Int, Float>()
+        for (p in pixels) {
+            if (Color.alpha(p) < 200) continue
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            val max = maxOf(r, g, b)
+            val min = minOf(r, g, b)
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            if (lum > 235f || lum < 15f) continue
+            val sat = if (max == 0) 0f else (max - min) / max.toFloat()
+            val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
+            counts[key] = (counts[key] ?: 0) + 1
+            satSum[key] = (satSum[key] ?: 0f) + sat
+        }
+        if (counts.isEmpty()) return null
+
+        // 优先选择“面积足够 + 饱和度较高”的色块；避免大面积灰白背景压过少量鲜明主色
+        var maxCount = 0
+        for (c in counts.values) if (c > maxCount) maxCount = c
+        val minCount = (maxCount * 0.18f).toInt().coerceAtLeast(1)
+        var best = -1
+        var bestScore = -1f
+        for ((key, count) in counts) {
+            if (count < minCount) continue
+            val sat = (satSum[key] ?: 0f) / count
+            val score = count * (0.15f + sat * 2.2f)
+            if (score > bestScore) {
+                bestScore = score
+                best = key
+            }
+        }
+        if (best < 0) return null
+
+        val r = (((best shr 8) and 0xF) shl 4) + 8
+        val g = (((best shr 4) and 0xF) shl 4) + 8
+        val b = ((best and 0xF) shl 4) + 8
+        val hsv = FloatArray(3)
+        Color.colorToHSV(Color.rgb(r.coerceAtMost(255), g.coerceAtMost(255), b.coerceAtMost(255)), hsv)
+        if (hsv[1] < 0.10f) {
+            // 近灰封面：用中性深灰，避免强行染色产生怪异色相
+            hsv[1] = 0f
+            hsv[2] = 0.34f
+        } else {
+            hsv[1] = hsv[1].coerceIn(0.34f, 0.78f)
+            hsv[2] = (hsv[2] * 0.75f + 0.25f).coerceIn(0.46f, 0.68f)
+        }
+        return ensureWhiteTextContrast(Color.HSVToColor(hsv))
+    }
+
+    /** 白字在背景上的对比度不足时，逐步降低明度（最多降到 0.30） */
+    private fun ensureWhiteTextContrast(color: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(color, hsv)
+        var v = hsv[2]
+        var c = color
+        while (whiteContrast(c) < 3.0f && v > 0.30f) {
+            v -= 0.02f
+            hsv[2] = v
+            c = Color.HSVToColor(hsv)
+        }
+        return c
+    }
+
+    private fun whiteContrast(color: Int): Float {
+        fun linear(channel: Int): Float {
+            val s = channel / 255f
+            return if (s <= 0.03928f) s / 12.92f else ((s + 0.055f) / 1.055f).pow(2.4f)
+        }
+        val lum = 0.2126f * linear(Color.red(color)) +
+            0.7152f * linear(Color.green(color)) +
+            0.0722f * linear(Color.blue(color))
+        return 1.05f / (lum + 0.05f)
+    }
+
+    private fun fallbackFmBg(h: HeaderVH): Int = MaterialColors.getColor(
+        h.cardFm, com.google.android.material.R.attr.colorSecondaryContainer, 0xFFF3DED7.toInt()
+    )
+
+    private fun fallbackFmFg(h: HeaderVH): Int = MaterialColors.getColor(
+        h.cardFm, com.google.android.material.R.attr.colorOnSecondaryContainer, 0xFF2C1512.toInt()
+    )
 
     private fun needLogin() {
         if (!isAdded) return

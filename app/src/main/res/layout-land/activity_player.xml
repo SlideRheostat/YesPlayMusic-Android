@@ -78,88 +78,123 @@
                 app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded12" />
         </androidx.constraintlayout.widget.ConstraintLayout>
 
-        <!-- 歌名过长时可左右滑动查看完整内容，不再省略号截断 -->
-        <HorizontalScrollView
-            android:id="@+id/song_name_scroll"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:fillViewport="true"
-            android:overScrollMode="never"
-            android:scrollbars="none">
-
-            <TextView
-                android:id="@+id/song_name"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:gravity="center"
-                android:maxLines="1"
-                android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-                android:textColor="?attr/colorOnSurface" />
-        </HorizontalScrollView>
-
-        <HorizontalScrollView
-            android:id="@+id/song_artist_scroll"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:fillViewport="true"
-            android:overScrollMode="never"
-            android:scrollbars="none">
-
-            <TextView
-                android:id="@+id/song_artist"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="?attr/selectableItemBackground"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingTop="2dp"
-                android:paddingBottom="2dp"
-                android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-                android:textColor="?attr/colorOnSurfaceVariant" />
-        </HorizontalScrollView>
-
-        <!-- M3 线性进展指标：4dp 轨道 + 2dp 圆角 + 端点停止圆点；
-             透明触摸层保留拖拽 seek（48dp 触控目标） -->
-        <FrameLayout
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginTop="4dp">
-
-            <com.google.android.material.progressindicator.LinearProgressIndicator
-                android:id="@+id/seek"
-                android:layout_width="match_parent"
-                android:layout_height="4dp"
-                android:layout_gravity="center_vertical"
-                android:max="10000"
-                android:progress="0"
-                app:indicatorColor="?attr/colorPrimary"
-                app:indicatorTrackGapSize="4dp"
-                app:trackColor="?attr/colorSurfaceContainerHighest"
-                app:trackCornerRadius="2dp"
-                app:trackStopIndicatorSize="4dp"
-                app:trackThickness="4dp" />
-
-            <View
-                android:id="@+id/seek_touch"
-                android:layout_width="match_parent"
-                android:layout_height="48dp" />
-        </FrameLayout>
-
+        <!-- 歌名/歌手左置，加号在最右侧用于添加到自建歌单 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="top"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <!-- 歌名过长时可左右滑动查看完整内容 -->
+                <HorizontalScrollView
+                    android:id="@+id/song_name_scroll"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fillViewport="true"
+                    android:overScrollMode="never"
+                    android:scrollbars="none">
+
+                    <TextView
+                        android:id="@+id/song_name"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="start"
+                        android:maxLines="1"
+                        android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
+                        android:textColor="?attr/colorOnSurface" />
+                </HorizontalScrollView>
+
+                <HorizontalScrollView
+                    android:id="@+id/song_artist_scroll"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:fillViewport="true"
+                    android:overScrollMode="never"
+                    android:scrollbars="none">
+
+                    <TextView
+                        android:id="@+id/song_artist"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:gravity="start"
+                        android:maxLines="1"
+                        android:paddingTop="2dp"
+                        android:paddingBottom="2dp"
+                        android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
+                        android:textColor="?attr/colorOnSurfaceVariant" />
+                </HorizontalScrollView>
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/btn_queue"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_circle_ripple"
+                android:contentDescription="@string/player_queue"
+                app:srcCompat="@drawable/ic_playlist"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_add_to_playlist"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_circle_ripple"
+                android:contentDescription="@string/add_to_playlist"
+                app:srcCompat="@drawable/ic_add"
+                app:tint="?attr/colorOnSurfaceVariant" />
+        </LinearLayout>
+
+        <!-- 时间位于进度条两侧，压缩整行高度 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <TextView
                 android:id="@+id/time_current"
-                android:layout_width="0dp"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
                 android:text="00:00"
                 android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
                 android:textColor="?attr/colorOnSurfaceVariant" />
+
+            <!-- M3 线性进展指标：4dp 轨道 + 2dp 圆角 + 端点停止圆点 -->
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_marginStart="8dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1">
+
+                <com.google.android.material.progressindicator.LinearProgressIndicator
+                    android:id="@+id/seek"
+                    android:layout_width="match_parent"
+                    android:layout_height="4dp"
+                    android:layout_gravity="center_vertical"
+                    android:max="10000"
+                    android:progress="0"
+                    app:indicatorColor="?attr/colorPrimary"
+                    app:indicatorTrackGapSize="4dp"
+                    app:trackColor="?attr/colorSurfaceContainerHighest"
+                    app:trackCornerRadius="2dp"
+                    app:trackStopIndicatorSize="4dp"
+                    app:trackThickness="4dp" />
+
+                <View
+                    android:id="@+id/seek_touch"
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp" />
+            </FrameLayout>
 
             <TextView
                 android:id="@+id/time_total"
@@ -170,80 +205,53 @@
                 android:textColor="?attr/colorOnSurfaceVariant" />
         </LinearLayout>
 
+        <!-- 控制区紧凑排布：图标成组居中，播放键无圆形底色 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:gravity="center_vertical"
+            android:gravity="center"
             android:orientation="horizontal">
 
             <ImageButton
                 android:id="@+id/btn_mode"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
+                android:layout_marginEnd="10dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@null"
                 app:srcCompat="@drawable/ic_repeat"
                 app:tint="?attr/colorOnSurfaceVariant" />
 
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
-
             <ImageButton
                 android:id="@+id/btn_prev"
-                android:layout_width="52dp"
-                android:layout_height="52dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="10dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@null"
                 app:srcCompat="@drawable/ic_prev"
                 app:tint="?attr/colorOnSurface" />
 
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
-
-            <FrameLayout
-                android:layout_width="64dp"
-                android:layout_height="64dp"
-                android:layout_marginStart="8dp"
-                android:layout_marginEnd="8dp">
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:background="@drawable/bg_circle_primary" />
-
-                <ImageButton
-                    android:id="@+id/btn_play"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@null"
-                    app:srcCompat="@drawable/ic_play"
-                    app:tint="?attr/colorOnPrimaryContainer" />
-            </FrameLayout>
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+            <ImageButton
+                android:id="@+id/btn_play"
+                android:layout_width="52dp"
+                android:layout_height="52dp"
+                android:layout_marginEnd="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@null"
+                app:srcCompat="@drawable/ic_play"
+                app:tint="?attr/colorOnSurface" />
 
             <ImageButton
                 android:id="@+id/btn_next"
-                android:layout_width="52dp"
-                android:layout_height="52dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="10dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@null"
                 app:srcCompat="@drawable/ic_next"
                 app:tint="?attr/colorOnSurface" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btn_like"

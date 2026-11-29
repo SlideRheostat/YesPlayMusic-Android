@@ -12,10 +12,10 @@
         android:background="?attr/colorSurface"
         app:elevation="0dp">
 
-        <!-- 账号栏 64dp + 喜欢卡片 236dp；向上滚动时整体折叠 -->
+        <!-- 账号栏 + 喜欢卡片：高度随内容，账号栏压缩后分类条随之上移 -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="300dp"
+            android:layout_height="wrap_content"
             android:orientation="vertical"
             app:layout_scrollFlags="scroll|exitUntilCollapsed">
 

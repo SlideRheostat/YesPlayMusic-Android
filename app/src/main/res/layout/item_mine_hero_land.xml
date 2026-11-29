@@ -19,6 +19,7 @@
         app:cardBackgroundColor="?attr/colorPrimaryContainer"
         app:cardCornerRadius="16dp"
         app:cardElevation="0dp"
+        app:cardPreventCornerOverlap="false"
         app:strokeWidth="0dp">
 
         <FrameLayout
@@ -29,15 +30,16 @@
                 android:id="@+id/liked_cover"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
+                android:background="?attr/colorSurfaceVariant"
                 android:contentDescription="@null"
                 android:scaleType="centerCrop"
                 app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded16" />
 
-            <!-- 固定深色蒙层：无论封面明暗，白色文字都保持可读 -->
+            <!-- 整卡压暗：与每日推荐一致，从左到右由暗到亮 -->
             <View
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:background="#99000000" />
+                android:background="@drawable/bg_daily_scrim" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -45,20 +47,26 @@
                 android:orientation="vertical"
                 android:padding="20dp">
 
-                <TextView
-                    android:layout_width="match_parent"
+                <LinearLayout
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/my_favorites"
-                    android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-                    android:textColor="#FFFFFF" />
+                    android:orientation="vertical">
 
-                <TextView
-                    android:id="@+id/liked_count"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-                    android:textColor="#E6FFFFFF" />
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/my_favorites"
+                        android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
+                        android:textColor="#FFFFFF" />
+
+                    <TextView
+                        android:id="@+id/liked_count"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
+                        android:textColor="#E6FFFFFF" />
+                </LinearLayout>
 
                 <View
                     android:layout_width="1dp"
@@ -67,12 +75,15 @@
 
                 <ImageButton
                     android:id="@+id/liked_play"
-                    android:layout_width="56dp"
-                    android:layout_height="56dp"
-                    android:background="@drawable/bg_circle_primary"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_gravity="end"
+                    android:background="@drawable/bg_play_glass_blur"
                     android:contentDescription="@string/play_all"
+                    android:padding="12dp"
+                    android:scaleType="fitCenter"
                     app:srcCompat="@drawable/ic_play"
-                    app:tint="?attr/colorOnPrimaryContainer" />
+                    app:tint="#FFFFFFFF" />
             </LinearLayout>
         </FrameLayout>
     </com.google.android.material.card.MaterialCardView>

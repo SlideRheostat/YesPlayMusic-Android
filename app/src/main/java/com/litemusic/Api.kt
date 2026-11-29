@@ -307,7 +307,7 @@ object Api {
         d.put("time", "3")
         // eapi 通道：官方同款接口 /api/radio/like。部分网络环境下 weapi（music.163.com）
         // 被风控返回空响应（即"收藏失败：空响应"），eapi 登录态由 header MUSIC_U 携带。
-        ApiClient.get("radio/like", d) { r ->
+        ApiClient.getPreferLinux("radio/like", d) { r ->
             if (r.isSuccess) {
                 cb(Result.success(true))
             } else {
@@ -592,14 +592,138 @@ object Api {
         val d = JSONObject()
         d.put("id", id)
         val path = if (sub) "playlist/subscribe" else "playlist/unsubscribe"
-        ApiClient.get(path, d, antiCheat = sub) { r -> cb(r.map { true }) }
+        ApiClient.getPreferLinux(path, d, antiCheat = sub) { r -> cb(r.map { true }) }
+    }
+
+    /** 我的自建歌单（排除收藏的他人歌单与“我喜欢的音乐”） */
+    fun myCreatedPlaylists(cb: (Result<List<Playlist>>) -> Unit) {
+        val d = JSONObject()
+        d.put("uid", Prefs.userId)
+        d.put("limit", 500)
+        d.put("offset", 0)
+        ApiClient.get("user/playlist", d) { r ->
+            cb(r.map { json ->
+                val arr = json.optJSONArray("playlist") ?: JSONArray()
+                val out = ArrayList<Playlist>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optInt("specialType") == 5) continue
+                    if (o.optBoolean("subscribed", false)) continue
+                    val creatorId = o.optJSONObject("creator")?.optLong("userId", 0) ?: 0
+                    if (creatorId > 0 && Prefs.userId > 0 && creatorId != Prefs.userId) continue
+                    val p = Parser.playlist(o)
+                    if (p.id > 0 && p.name.isNotEmpty()) out.add(p)
+                }
+                out
+            })
+        }
+    }
+
+    /** 新建歌单，返回新歌单 id（linuxapi 风控最宽松，失败依次回退 eapi / weapi） */
+    fun createPlaylist(name: String, cb: (Result<Long>) -> Unit) {
+        val d = JSONObject().put("name", name).put("privacy", 0)
+        val parse: (JSONObject) -> Long = { json ->
+            val id = json.optLong("id", json.optJSONObject("playlist")?.optLong("id", 0) ?: 0)
+            if (id <= 0) throw ApiException(-7, "创建歌单失败")
+            id
+        }
+        ApiClient.getLinuxApi("playlist/create", JSONObject(d.toString())) { r ->
+            if (r.isSuccess) {
+                Result.runCatching { parse(r.getOrThrow()) }
+                    .onSuccess { cb(Result.success(it)) }
+                    .onFailure { cb(Result.failure(it)) }
+            } else {
+                ApiClient.get("playlist/create", JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess) {
+                        Result.runCatching { parse(r2.getOrThrow()) }
+                            .onSuccess { cb(Result.success(it)) }
+                            .onFailure { cb(Result.failure(it)) }
+                    } else {
+                        ApiClient.getWeapi("playlist/create", JSONObject(d.toString())) { r3 ->
+                            cb(r3.map(parse))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 把歌曲添加到指定歌单（linuxapi 优先，依次回退 eapi / weapi；重复添加视为成功） */
+    fun addSongToPlaylist(pid: Long, songId: Long, cb: (Result<Boolean>) -> Unit) {
+        val d = JSONObject()
+            .put("op", "add")
+            .put("pid", pid)
+            .put("trackIds", "[$songId]")
+            .put("imme", true)
+        // 服务端对重复歌曲返回 502「歌单内歌曲重复」，对用户而言目标已达成
+        val duplicated: (Throwable?) -> Boolean = { e ->
+            (e as? ApiException)?.code == 502 || (e?.message?.contains("重复") == true)
+        }
+        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
+            if (r.isSuccess || duplicated(r.exceptionOrNull())) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess || duplicated(r2.exceptionOrNull())) {
+                        cb(Result.success(true))
+                    } else {
+                        ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
+                            cb(r3.map { true })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 删除自建歌单（linuxapi 优先，失败依次回退 eapi / weapi） */
+    fun deletePlaylist(pid: Long, cb: (Result<Boolean>) -> Unit) {
+        val d = JSONObject().put("pid", pid)
+        ApiClient.getLinuxApi("playlist/delete", JSONObject(d.toString())) { r ->
+            if (r.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get("playlist/delete", JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess) {
+                        cb(Result.success(true))
+                    } else {
+                        ApiClient.getWeapi("playlist/delete", JSONObject(d.toString())) { r3 ->
+                            cb(r3.map { true })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 从自建歌单中移除歌曲（op=del） */
+    fun removeSongFromPlaylist(pid: Long, songId: Long, cb: (Result<Boolean>) -> Unit) {
+        val d = JSONObject()
+            .put("op", "del")
+            .put("pid", pid)
+            .put("trackIds", "[$songId]")
+        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
+            if (r.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess) {
+                        cb(Result.success(true))
+                    } else {
+                        ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
+                            cb(r3.map { true })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /** 收藏/取消收藏专辑（官方 album_sub / album_unsub） */
     fun albumSub(id: Long, sub: Boolean, cb: (Result<Boolean>) -> Unit) {
         val d = JSONObject()
         d.put("id", id)
-        ApiClient.get(if (sub) "album/sub" else "album/unsub", d) { r ->
+        ApiClient.getPreferLinux(if (sub) "album/sub" else "album/unsub", d) { r ->
             cb(r.map { true })
         }
     }
@@ -642,7 +766,7 @@ object Api {
     }
 
     fun logout(cb: (Result<Boolean>) -> Unit) {
-        ApiClient.get("logout", JSONObject()) { r ->
+        ApiClient.getPreferLinux("logout", JSONObject()) { r ->
             Prefs.clearLogin()
             cb(r.map { true })
         }

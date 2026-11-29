@@ -141,6 +141,16 @@ object Prefs {
         get() = sp.getBoolean("playerFullscreen", false)
         set(v) { sp.edit().putBoolean("playerFullscreen", v).apply() }
 
+    /** 播放会话快照（队列/下标/模式），用于服务被系统回收后恢复播放 */
+    var session: String
+        get() = sp.getString("session", "") ?: ""
+        set(v) { sp.edit().putString("session", v).apply() }
+
+    /** 自定义主题色（#RRGGBB），为空表示使用默认主题色 */
+    var themeColorHex: String
+        get() = sp.getString("themeColorHex", "") ?: ""
+        set(v) { sp.edit().putString("themeColorHex", v).apply() }
+
     val loggedIn: Boolean get() = musicU.isNotEmpty()
 
     // ---- 搜索历史：最近 50 个关键词，去重，最新在前 ----
@@ -194,6 +204,7 @@ object Prefs {
         get() = sp.getString("extraCookies", "") ?: ""
         set(v) { sp.edit().putString("extraCookies", v).apply() }
 
+    @Synchronized
     fun saveCookie(k: String, v: String) {
         if (v.isEmpty() || v == "null") return
         when (k) {

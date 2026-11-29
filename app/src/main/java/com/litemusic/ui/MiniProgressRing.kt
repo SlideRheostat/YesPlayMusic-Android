@@ -73,6 +73,19 @@ class MiniProgressRing @JvmOverloads constructor(
         }
     }
 
+    /** 自定义主题色：覆盖进度弧与未播放轨道颜色 */
+    fun setAccent(color: Int) {
+        indicatorPaint.color = color
+        // 轨道使用同色低透明度，保证深浅色主题下都可读
+        trackPaint.color = android.graphics.Color.argb(
+            0x4D,
+            android.graphics.Color.red(color),
+            android.graphics.Color.green(color),
+            android.graphics.Color.blue(color),
+        )
+        invalidate()
+    }
+
     override fun onDetachedFromWindow() {
         animator?.cancel()
         animator = null

@@ -68,9 +68,8 @@ class MainActivity : AppCompatActivity() {
 
         landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-        // M3 导航栏配色：选中图标 onSecondaryContainer、选中标签 onSurface、未选中 onSurfaceVariant
-        colorActive = MaterialColors.getColor(
-            this, com.google.android.material.R.attr.colorOnSecondaryContainer, 0xFF2C1512.toInt())
+        // M3 导航栏配色：选中图标使用主题强调色，未选中 onSurfaceVariant
+        colorActive = ThemeAccent.navActive(this)
         colorOnSurface = MaterialColors.getColor(
             this, com.google.android.material.R.attr.colorOnSurface, 0xFF201A19.toInt())
         colorInactive = MaterialColors.getColor(
@@ -169,7 +168,15 @@ class MainActivity : AppCompatActivity() {
         }
         if (Prefs.loggedIn) {
             // 先拉账号信息（自愈老版本遗留的 userId 缺失），完成后再刷新红心列表
-            com.litemusic.Api.account { LikedStore.refresh() }
+            com.litemusic.Api.account {
+                LikedStore.refresh()
+                // 云端听歌排行合并进本地历史，实现多端历史同步
+                com.litemusic.Api.playRecord(1) { r ->
+                    r.getOrNull()?.let { list ->
+                        com.litemusic.HistoryStore.mergeCloud(list.map { it.song })
+                    }
+                }
+            }
         }
     }
 
@@ -386,6 +393,16 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         mini.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 底栏直接着色：不依赖整树遍历的时序，确保自定义主题色始终生效
+        val accentContainer = ThemeAccent.container(this)
+        ThemeAccent.tintBackground(indicator, accentContainer)
+        ThemeAccent.tintBackground(indicatorHint, accentContainer)
+        colorActive = ThemeAccent.navActive(this)
+        applyTabSelection(selectedTab)
     }
 
     override fun onStop() {

@@ -4,11 +4,14 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
@@ -19,7 +22,6 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.snackbar.Snackbar
-import com.google.android.material.textfield.TextInputEditText
 import com.litemusic.Api
 import com.litemusic.HistoryStore
 import com.litemusic.ImageLoader
@@ -38,7 +40,9 @@ class SearchFragment : Fragment() {
     private enum class Scope { ALL, LIKED, PLAYLISTS, ALBUMS }
     private enum class Type { SONG, PLAYLIST, ALBUM, ARTIST }
 
-    private lateinit var input: TextInputEditText
+    private lateinit var input: EditText
+    /** 搜索框提示文字：固定在输入位置，随输入淡出、随清空淡入 */
+    private lateinit var hintView: TextView
     private lateinit var recycler: RecyclerView
     private lateinit var emptyTip: TextView
     private lateinit var typeGroup: ChipGroup
@@ -59,6 +63,7 @@ class SearchFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         input = view.findViewById(R.id.search_input)
+        hintView = view.findViewById(R.id.search_hint)
         recycler = view.findViewById(R.id.recycler)
         emptyTip = view.findViewById(R.id.empty_tip)
         typeGroup = view.findViewById(R.id.type_group)
@@ -101,6 +106,21 @@ class SearchFragment : Fragment() {
             typeGroup.visibility = if (scope == Scope.ALL) View.VISIBLE else View.GONE
             runSearch()
         }
+        // 自定义主题色：仅用于输入光标；「搜索」提示文字保持次要文字色
+        val accent = ThemeAccent.primary(requireContext())
+        ThemeAccent.tintCursor(input, accent)
+        // 提示文字与输入文字同位置：光标出现时淡出，失焦且无内容时淡入
+        alignSearchHint()
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                updateHint()
+            }
+        })
+        input.setOnFocusChangeListener { _, _ -> updateHint() }
+        updateHint(animate = false)
+
         input.setOnEditorActionListener { _, actionId, event ->
             // 软键盘「搜索」键，或硬件/外接键盘回车，都触发搜索
             if (actionId == EditorInfo.IME_ACTION_SEARCH ||
@@ -112,9 +132,53 @@ class SearchFragment : Fragment() {
         }
 
         showHome()
+        // 自定义主题色：搜索对象/筛选/历史等 Chip 与页面内强调色
+        ThemeAccent.apply(view, requireContext())
     }
 
     private fun keyword(): String = input.text?.toString()?.trim() ?: ""
+
+    /** 提示文字原地淡出（获得焦点或有输入）/淡入（失焦且为空） */
+    private fun fadeHint(show: Boolean, animate: Boolean = true) {
+        if (!::hintView.isInitialized) return
+        hintView.animate().cancel()
+        val target = if (show) 1f else 0f
+        if (!animate) {
+            hintView.alpha = target
+            return
+        }
+        hintView.animate().alpha(target).setDuration(if (show) 180L else 120L).start()
+    }
+
+    /** 提示文字显示条件：输入框未获得焦点且内容为空（光标出现时淡出） */
+    private fun updateHint(animate: Boolean = true) {
+        if (!::hintView.isInitialized) return
+        fadeHint(!input.hasFocus() && input.text.isNullOrEmpty(), animate)
+    }
+
+    /**
+     * 把提示文字对齐到输入文字的位置（左边界），并在搜索框竖直方向居中，
+     * 使「搜索」停在框内中间，不再随焦点上浮或偏下。
+     */
+    private fun alignSearchHint(retry: Boolean = true) {
+        view?.post {
+            if (!isAdded || !::hintView.isInitialized) return@post
+            val box = view?.findViewById<View>(R.id.search_layout) ?: return@post
+            if (input.width == 0 || hintView.width == 0 || box.height == 0) {
+                if (retry) alignSearchHint(false)
+                return@post
+            }
+            val inLoc = IntArray(2)
+            val hintLoc = IntArray(2)
+            val boxLoc = IntArray(2)
+            input.getLocationOnScreen(inLoc)
+            hintView.getLocationOnScreen(hintLoc)
+            box.getLocationOnScreen(boxLoc)
+            hintView.translationX += (inLoc[0] + input.totalPaddingLeft - hintLoc[0]).toFloat()
+            hintView.translationY +=
+                (boxLoc[1] + box.height / 2f - (hintLoc[1] + hintView.height / 2f))
+        }
+    }
 
     /** 输入为空时回车/搜索 → 回到搜索首页 */
     private fun doSearch() {
@@ -174,6 +238,8 @@ class SearchFragment : Fragment() {
             }
             historyGroup.addView(chip)
         }
+        // 自定义主题色：应用到搜索历史 Chip
+        ThemeAccent.apply(historyGroup, requireContext())
     }
 
     private fun dismissSearchFocus() {

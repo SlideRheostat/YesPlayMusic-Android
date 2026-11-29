@@ -19,6 +19,8 @@ class ApiException(val code: Int, message: String) : Exception(message)
  * 已在 Node 环境对真实接口验证通过）。
  */
 object ApiClient {
+    // ---- 网易云协议常量（服务端升级后可能失效，统一集中在此便于更新） ----
+
     private const val BASE = "https://interface3.music.163.com/eapi/"
     private const val WEAPI_BASE = "https://music.163.com/weapi/"
     private const val DOMAIN = "https://music.163.com"
@@ -26,8 +28,9 @@ object ApiClient {
     private const val LINUX_KEY = "rFgB&h#%2?^eDg:Q"
     private const val LINUX_UA =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36"
+    /** iPhone 客户端 UA：eapi 通道伪装客户端版本，官方升级后需同步更新 */
     private const val UA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
-    // 官方 playlist_subscribe 模块收藏时强制携带的反作弊 token（NeteaseCloudMusicApi config.json）
+    /** 官方 playlist_subscribe 模块收藏时强制携带的反作弊 token（NeteaseCloudMusicApi config.json），可能随官方轮换失效 */
     private const val CHECK_TOKEN =
         "9ca17ae2e6ffcda170e2e6ee8af14fbabdb988f225b3868eb2c15a879b9a83d274a790ac8ff54a97b889d5d42af0feaec3b92af58cff99c470a7eafd88f75e839a9ea7c14e909da883e83fb692a3abdb6b92adee9e"
     private const val WEAPI_UA =
@@ -37,7 +40,14 @@ object ApiClient {
     private const val CLIENTLOG_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private val executor = Executors.newSingleThreadExecutor()
+    /**
+     * 常规请求使用小线程池（3 路并发），降低歌单详情补全等多请求场景的串行等待；
+     * 写操作仍靠 linuxapi 优先 + eapi/weapi 回退，风控风险由通道策略控制。
+     */
+    private val executor = Executors.newFixedThreadPool(3)
+
+    /** 打卡上报必须保持先后顺序（startplay 先于 play），单独串行执行 */
+    private val logExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
     fun get(path: String, data: JSONObject, antiCheat: Boolean = false, cb: (Result<JSONObject>) -> Unit) {
@@ -48,6 +58,31 @@ object ApiClient {
                 Result.failure(e)
             }
             main.post { cb(result) }
+        }
+    }
+
+    /**
+     * 优先走 linuxapi（官方 Linux 桌面端通道，风控最宽松），失败再回退 eapi / weapi。
+     * 用于收藏、关注、歌单增删等敏感写操作。
+     */
+    fun getPreferLinux(
+        path: String,
+        data: JSONObject,
+        antiCheat: Boolean = false,
+        cb: (Result<JSONObject>) -> Unit,
+    ) {
+        getLinuxApi(path, data) { r1 ->
+            if (r1.isSuccess) {
+                cb(r1)
+            } else {
+                get(path, data, antiCheat) { r2 ->
+                    if (r2.isSuccess) {
+                        cb(r2)
+                    } else {
+                        getWeapi(path, JSONObject(data.toString())) { r3 -> cb(r3) }
+                    }
+                }
+            }
         }
     }
 
@@ -73,7 +108,7 @@ object ApiClient {
      * 失败只写日志，绝不影响播放。
      */
     fun sendWeblog(action: String, json: JSONObject, cb: ((Result<JSONObject>) -> Unit)? = null) {
-        executor.execute {
+        logExecutor.execute {
             val result = try {
                 Result.success(doSendWeblog(action, json))
             } catch (e: Throwable) {
@@ -220,6 +255,11 @@ object ApiClient {
         return true
     }
 
+    /**
+     * weapi 写操作要求 Cookie 中的 __csrf 与表单 csrf_token 一致；缺失时先补齐会话。
+     * 小线程池下并发进入会导致 csrf 刷新竞争，这里串行化 weapi 请求。
+     */
+    @Synchronized
     private fun doRequestWeapi(path: String, data: JSONObject): JSONObject {
         // weapi 写操作要求 Cookie 中的 __csrf 与表单 csrf_token 一致；缺失时先补齐会话
         ensureCsrf()

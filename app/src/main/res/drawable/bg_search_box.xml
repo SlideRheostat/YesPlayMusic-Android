@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 搜索框底色：与 TextInputLayout FilledBox 视觉一致的圆角矩形 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/search_box" />
+    <corners android:radius="28dp" />
+</shape>

@@ -55,6 +55,12 @@ class LoadingBar @JvmOverloads constructor(
         postOnAnimation(frame)
     }
 
+    /** 自定义主题色：覆盖进度段颜色 */
+    fun setAccent(color: Int) {
+        indicatorPaint.color = color
+        invalidate()
+    }
+
     fun hide() {
         removeCallbacks(frame)
         visibility = GONE

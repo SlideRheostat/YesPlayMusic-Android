@@ -75,12 +75,12 @@ class MiniPlayerController(activity: Activity, root: View) : PlayerService.Liste
     }
 
     fun onStart() {
-        PlayerService.listeners.add(this)
+        PlayerService.addListener(this)
         sync()
     }
 
     fun onStop() {
-        PlayerService.listeners.remove(this)
+        PlayerService.removeListener(this)
     }
 
     private fun sync() {

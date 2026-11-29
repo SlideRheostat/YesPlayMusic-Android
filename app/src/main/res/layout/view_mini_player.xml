@@ -62,7 +62,8 @@
             android:layout_height="48dp"
             android:contentDescription="@null"
             app:icon="@drawable/ic_prev"
-            app:iconTint="?attr/colorOnSurface" />
+            app:iconTint="?attr/colorOnSurface"
+            app:rippleColor="?attr/colorControlHighlight" />
 
         <!-- 播放键外圈：M3 环形进度指示器（细描边、主题配色），随播放进度实时推进 -->
         <FrameLayout
@@ -71,19 +72,20 @@
 
             <com.litemusic.ui.MiniProgressRing
                 android:id="@+id/mini_progress"
-                android:layout_width="56dp"
-                android:layout_height="56dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_gravity="center" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/mini_play"
-                style="@style/Widget.Material3.Button.IconButton.Filled"
+                style="@style/Widget.Material3.Button.IconButton"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
                 app:icon="@drawable/ic_play"
-                app:iconTint="?attr/colorOnPrimary" />
+                app:iconTint="?attr/colorOnSurface"
+                app:rippleColor="?attr/colorControlHighlight" />
         </FrameLayout>
 
         <com.google.android.material.button.MaterialButton
@@ -93,6 +95,7 @@
             android:layout_height="48dp"
             android:contentDescription="@null"
             app:icon="@drawable/ic_next"
-            app:iconTint="?attr/colorOnSurface" />
+            app:iconTint="?attr/colorOnSurface"
+            app:rippleColor="?attr/colorControlHighlight" />
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

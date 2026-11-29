@@ -17,6 +17,7 @@
             android:id="@+id/cover"
             android:layout_width="0dp"
             android:layout_height="0dp"
+            android:background="?attr/colorSurfaceVariant"
             android:contentDescription="@null"
             android:scaleType="centerCrop"
             app:srcCompat="@drawable/ic_music_note"

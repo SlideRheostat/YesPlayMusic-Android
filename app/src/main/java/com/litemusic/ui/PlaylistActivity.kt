@@ -11,6 +11,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.litemusic.Api
 import com.litemusic.Playlist
@@ -31,6 +32,11 @@ class PlaylistActivity : AppCompatActivity() {
     private lateinit var mini: MiniPlayerController
     private var detail: Playlist? = null
     private var subBusy = false
+    private var playlistId = 0L
+    /** 页面类型：0 歌单 1 每日推荐 2 我喜欢的 3 专辑 */
+    private var type = 0
+    /** 是否是我创建的歌单（可移除歌曲） */
+    private var editable = false
 
     companion object {
         private const val EXTRA_TYPE = "type"   // 0 歌单 1 每日推荐 2 我喜欢的 3 专辑
@@ -54,9 +60,10 @@ class PlaylistActivity : AppCompatActivity() {
                 .putExtra(EXTRA_TYPE, 1).putExtra(EXTRA_NAME, ctx.getString(R.string.daily_recommend))
         }
 
-        fun liked(ctx: Context): Intent {
+        fun liked(ctx: Context, id: Long = 0L): Intent {
             return Intent(ctx, PlaylistActivity::class.java)
-                .putExtra(EXTRA_TYPE, 2).putExtra(EXTRA_NAME, ctx.getString(R.string.my_favorites))
+                .putExtra(EXTRA_TYPE, 2).putExtra(EXTRA_ID, id)
+                .putExtra(EXTRA_NAME, ctx.getString(R.string.my_favorites))
         }
     }
 
@@ -72,7 +79,9 @@ class PlaylistActivity : AppCompatActivity() {
         mini = MiniPlayerController(this, findViewById(android.R.id.content))
 
         val type = intent.getIntExtra(EXTRA_TYPE, 0)
+        this.type = type
         val name = intent.getStringExtra(EXTRA_NAME) ?: ""
+        playlistId = intent.getLongExtra(EXTRA_ID, 0)
         titleView.text = name
         recycler.layoutManager = LinearLayoutManager(this)
 
@@ -90,7 +99,18 @@ class PlaylistActivity : AppCompatActivity() {
         loading.show()
         when (type) {
             1 -> Api.recommendSongs { r -> handle(r) }
-            2 -> loadLiked()
+            2 -> if (playlistId > 0) {
+                // 已知“我喜欢的音乐”歌单 id 时直接拉歌单详情，避免 300 首上限
+                Api.playlistDetail(playlistId) { r ->
+                    r.getOrNull()?.let { (pl, list) ->
+                        detail = pl
+                        subtitleView.text = getString(R.string.track_count, list.size)
+                    }
+                    handle(r.map { it.second })
+                }
+            } else {
+                loadLiked()
+            }
             3 -> Api.albumDetail(intent.getLongExtra(EXTRA_ID, 0)) { r ->
                 handle(r.map { it.second })
                 r.getOrNull()?.let { (album, list) ->
@@ -104,21 +124,33 @@ class PlaylistActivity : AppCompatActivity() {
                 }
             }
             else -> Api.playlistDetail(intent.getLongExtra(EXTRA_ID, 0)) { r ->
-                handle(r.map { it.second })
                 r.getOrNull()?.let { (pl, list) ->
                     detail = pl
+                    // 仅自己创建且未收藏的歌单允许移除歌曲
+                    editable = pl.creatorId > 0 && pl.creatorId == Prefs.userId && !pl.subscribed
                     updateSubBtn()
                     subtitleView.text = getString(R.string.track_count, list.size)
                 }
+                handle(r.map { it.second })
             }
         }
     }
 
-    /** 歌单/专辑页显示收藏按钮（每日推荐、我喜欢的、以及指定隐藏的页面不显示） */
+    /** 歌单/专辑页显示收藏按钮（每日推荐、我喜欢的、自建歌单以及指定隐藏的页面不显示） */
     private fun updateSubBtn() {
-        val type = intent.getIntExtra(EXTRA_TYPE, 0)
-        if (type != 0 && type != 3) return
-        if (intent.getBooleanExtra(EXTRA_HIDE_SUB, false)) return
+        if (type != 0 && type != 3) {
+            btnSub.visibility = View.GONE
+            return
+        }
+        // 自建歌单不需要“收藏自己的歌单”，隐藏右上角爱心
+        if (editable) {
+            btnSub.visibility = View.GONE
+            return
+        }
+        if (intent.getBooleanExtra(EXTRA_HIDE_SUB, false)) {
+            btnSub.visibility = View.GONE
+            return
+        }
         btnSub.visibility = View.VISIBLE
         val sub = detail?.subscribed == true
         btnSub.setImageResource(if (sub) R.drawable.ic_heart_filled else R.drawable.ic_heart)
@@ -126,7 +158,6 @@ class PlaylistActivity : AppCompatActivity() {
 
     private fun toggleSub() {
         val d = detail ?: return
-        val type = intent.getIntExtra(EXTRA_TYPE, 0)
         if (!Prefs.loggedIn) {
             Toast.makeText(this, R.string.not_logged_in, Toast.LENGTH_SHORT).show()
             return
@@ -185,11 +216,74 @@ class PlaylistActivity : AppCompatActivity() {
         r.onSuccess {
             songs = it.filter { s -> s.id > 0 }
             subtitleView.text = if (subtitleView.text.isEmpty()) getString(R.string.track_count, songs.size) else subtitleView.text
-            recycler.adapter = SongAdapter(songs) { index ->
-                PlayerService.play(this, songs, index)
-            }
+            bindAdapter()
         }.onFailure {
             Snackbar.make(recycler, it.message ?: getString(R.string.error_network), Snackbar.LENGTH_LONG).show()
+        }
+    }
+
+    /** 自建歌单：长按歌曲确认移除；「我喜欢的音乐」右侧显示时长而非红心 */
+    private fun bindAdapter() {
+        val likedPage = intent.getIntExtra(EXTRA_TYPE, 0) == 2
+        recycler.adapter = SongAdapter(
+            songs = songs,
+            showLike = !likedPage,
+            showDuration = likedPage,
+            onItemLongClick = when {
+                editable -> ({ song: Song ->
+                    val pos = songs.indexOfFirst { it.id == song.id }
+                    if (pos >= 0) removeSong(pos, song)
+                })
+                likedPage -> ({ song: Song ->
+                    val pos = songs.indexOfFirst { it.id == song.id }
+                    if (pos >= 0) removeLikedSong(pos, song)
+                })
+                else -> null
+            },
+        ) { index ->
+            PlayerService.play(this, songs, index)
+        }
+    }
+
+    /** 「我喜欢的音乐」：长按删除即取消收藏 */
+    private fun removeLikedSong(pos: Int, song: Song) {
+        Api.like(song.id, false) { r ->
+            if (isFinishing || isDestroyed) return@like
+            if (r.isSuccess) {
+                LikedStore.setLiked(song.id, false)
+                val list = songs.toMutableList()
+                if (pos in list.indices) list.removeAt(pos)
+                songs = list
+                bindAdapter()
+                subtitleView.text = getString(R.string.track_count, songs.size)
+                Toast.makeText(this, R.string.deleted, Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    r.exceptionOrNull()?.message ?: getString(R.string.delete_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    private fun removeSong(pos: Int, song: Song) {
+        Api.removeSongFromPlaylist(playlistId, song.id) { r ->
+            if (isFinishing || isDestroyed) return@removeSongFromPlaylist
+            if (r.isSuccess) {
+                val list = songs.toMutableList()
+                if (pos in list.indices) list.removeAt(pos)
+                songs = list
+                bindAdapter()
+                subtitleView.text = getString(R.string.track_count, songs.size)
+                Toast.makeText(this, R.string.deleted, Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    r.exceptionOrNull()?.message ?: getString(R.string.delete_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
 }
