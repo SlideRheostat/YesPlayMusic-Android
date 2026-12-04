@@ -71,6 +71,24 @@
                 android:visibility="invisible" />
         </LinearLayout>
 
+        <!-- 竖屏：音乐库式分类切换（热门歌曲 / 所有专辑 / EP 和单曲） -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_artist_section"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginTop="2dp"
+            android:layout_marginBottom="2dp"
+            android:minHeight="40dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="@string/hot_songs"
+            app:icon="@drawable/ic_expand"
+            app:iconGravity="textEnd"
+            app:iconPadding="4dp"
+            app:iconTint="?attr/colorOnSecondaryContainer" />
+
         <com.litemusic.ui.LoadingBar
             android:id="@+id/progress"
             android:layout_width="match_parent"

@@ -23,7 +23,10 @@ object Prefs {
             ntesNnid = "$ntesNuid,${System.currentTimeMillis()}"
         }
         if (nmtid.isEmpty()) {
-            nmtid = randomHex()
+            nmtid = newNmtid()
+        } else if (!nmtid.startsWith("00O")) {
+            // 旧版本随机 hex 不是官方 NMTID 格式，重新生成以免被风控
+            nmtid = newNmtid()
         }
         if (wnmcid.isEmpty()) {
             wnmcid = newWnmcid()
@@ -209,6 +212,7 @@ object Prefs {
         if (v.isEmpty() || v == "null") return
         when (k) {
             "MUSIC_U" -> musicU = v
+            "MUSIC_A" -> musicA = v
             "__csrf" -> csrf = v
             "__NMTID_0" -> putExtra("NMTID", v)
             // 官方做法：登录/响应下发的全部 cookie 都持久化（result.cookie.join(';')），
@@ -227,6 +231,8 @@ object Prefs {
     fun weapiCookieHeader(): String {
         val map = LinkedHashMap<String, String>()
         if (musicU.isNotEmpty()) map["MUSIC_U"] = musicU
+        // 匿名会话令牌：登录/关注等风控接口要求携带，缺失会被判 -462
+        if (musicA.isNotEmpty()) map["MUSIC_A"] = musicA
         if (csrf.isNotEmpty()) map["__csrf"] = csrf
         // 对照 @neteaseapireborn/api util/request.js processCookieObject 的必备字段
         map["__remember_me"] = "true"
@@ -240,7 +246,7 @@ object Prefs {
         map["os"] = "pc"
         map["channel"] = "netease"
         map["appver"] = "3.1.17.204416"
-        map["NMTID"] = nmtid
+        map["NMTID"] = nmtidHeader
         // 登录/响应下发的其余 cookie 一并回传（不覆盖上面已计算的必备字段）
         try {
             val obj = org.json.JSONObject(extraCookies)
@@ -249,6 +255,23 @@ object Prefs {
             }
         } catch (_: Exception) {}
         return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    /** eapi 头部使用的 NMTID：优先服务端下发值，其次本地随机值 */
+    val nmtidHeader: String
+        get() {
+            val extra = try { org.json.JSONObject(extraCookies) } catch (e: Exception) { null }
+            val v = extra?.optString("NMTID").orEmpty()
+            return v.ifEmpty { nmtid }
+        }
+
+    private fun newNmtid(): String {
+        // 官方 NMTID 形如 00O + 19 位随机字符；本地先用该格式，服务端下发后会覆盖
+        val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        val rnd = java.util.Random()
+        val sb = StringBuilder("00O")
+        repeat(19) { sb.append(chars[rnd.nextInt(chars.length)]) }
+        return sb.toString()
     }
 
     private fun newWnmcid(): String {

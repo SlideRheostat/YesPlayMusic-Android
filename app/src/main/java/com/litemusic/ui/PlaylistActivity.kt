@@ -19,6 +19,7 @@ import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
+import com.litemusic.player.PlayerWidget
 
 /** 歌单/每日推荐/我喜欢的 通用歌曲列表页 */
 class PlaylistActivity : AppCompatActivity() {
@@ -251,6 +252,7 @@ class PlaylistActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return@like
             if (r.isSuccess) {
                 LikedStore.setLiked(song.id, false)
+                PlayerWidget.update(this)
                 val list = songs.toMutableList()
                 if (pos in list.indices) list.removeAt(pos)
                 songs = list

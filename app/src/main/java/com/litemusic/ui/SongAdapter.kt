@@ -18,6 +18,7 @@ import com.litemusic.ImageLoader
 import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
+import com.litemusic.player.PlayerWidget
 import java.util.Locale
 
 /** 通用歌曲列表适配器（搜索/歌单/收藏/缓存列表共用） */
@@ -174,6 +175,8 @@ class SongAdapter(
             Api.like(song.id, now) { r ->
                 if (r.isSuccess) {
                     LikedStore.setLiked(song.id, now)
+                    // 同步桌面小组件的红心状态
+                    PlayerWidget.update(h.itemView.context)
                     // ViewHolder 可能已被复用，仅当仍绑定这首歌时才更新图标
                     if (h.itemView.tag == song.id) {
                         h.like.setImageResource(if (now) R.drawable.ic_heart_filled else R.drawable.ic_heart)

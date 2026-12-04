@@ -151,51 +151,41 @@
         </FrameLayout>
     </com.google.android.material.card.MaterialCardView>
 
+    <!-- 音乐库分类选择 + 设置：同一行，右侧放置设置入口，提升纵向空间利用率 -->
     <LinearLayout
-        android:id="@+id/row_settings"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:background="?attr/selectableItemBackground"
         android:gravity="center_vertical"
-        android:minHeight="56dp"
         android:orientation="horizontal">
 
-        <ImageView
-            android:layout_width="24dp"
-            android:layout_height="24dp"
-            android:contentDescription="@null"
-            app:srcCompat="@drawable/ic_settings" />
-
-        <TextView
-            android:layout_width="0dp"
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_library_section"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="16dp"
-            android:layout_weight="1"
-            android:text="@string/settings"
-            android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
-            android:textColor="?attr/colorOnSurface" />
+            android:minHeight="40dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="@string/tab_playlists"
+            app:icon="@drawable/ic_expand"
+            app:iconGravity="textEnd"
+            app:iconPadding="4dp"
+            app:iconTint="?attr/colorOnSecondaryContainer" />
 
-        <ImageView
-            android:layout_width="24dp"
-            android:layout_height="24dp"
-            android:contentDescription="@null"
-            app:srcCompat="@drawable/ic_arrow_right" />
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <ImageButton
+            android:id="@+id/btn_settings"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/settings"
+            android:padding="10dp"
+            app:srcCompat="@drawable/ic_settings"
+            app:tint="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
-
-    <!-- 音乐库内容选择：居左放在设置下方，按钮名称即当前展示的内容类型 -->
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btn_library_section"
-        style="@style/Widget.Material3.Button.TonalButton"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:minHeight="40dp"
-        android:paddingStart="16dp"
-        android:paddingEnd="16dp"
-        android:text="@string/tab_playlists"
-        app:icon="@drawable/ic_expand"
-        app:iconGravity="textEnd"
-        app:iconPadding="4dp"
-        app:iconTint="?attr/colorOnSecondaryContainer" />
 </LinearLayout>

@@ -39,11 +39,19 @@ object Weapi {
     private fun rsa(text: String): String {
         val der = Base64.decode(PUB_B64, Base64.NO_WRAP)
         val pub = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(der))
-        val c = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        // 官方 util/crypto.js 使用 forge 的 'NONE'（无填充）RSA，而不是 PKCS#1。
+        // 服务端按原始 RSA 解密，PKCS1 填充会导致整个 weapi 请求被丢弃（空响应）。
+        val key = pub as java.security.interfaces.RSAPublicKey
+        val size = (key.modulus.bitLength() + 7) / 8
+        val raw = text.toByteArray(Charsets.UTF_8)
+        val block = ByteArray(size)
+        System.arraycopy(raw, 0, block, size - raw.size, raw.size)
+        val c = Cipher.getInstance("RSA/ECB/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, pub)
-        val bytes = c.doFinal(text.toByteArray())
+        val bytes = c.doFinal(block)
         val s = StringBuilder(bytes.size * 2)
-        for (b in bytes) s.append(String.format("%02x", b))
+        // Byte 为负数时 %02x 可能输出 8 位补码，必须按无符号字节格式化，否则 encSecKey 长度错误
+        for (b in bytes) s.append(String.format("%02x", b.toInt() and 0xFF))
         return s.toString()
     }
 }

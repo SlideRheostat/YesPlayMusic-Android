@@ -1237,7 +1237,7 @@ class MineFragment : Fragment() {
         h.favPlay.setOnClickListener {
             if (loggedIn) openLiked() else startActivity(Intent(requireContext(), LoginActivity::class.java))
         }
-        h.settingsRow.setOnClickListener { startActivity(Intent(requireContext(), SettingsActivity::class.java)) }
+        h.settingsButton.setOnClickListener { startActivity(Intent(requireContext(), SettingsActivity::class.java)) }
         h.sectionButton.text = sectionLabel(portraitSection)
         h.sectionButton.setOnClickListener { showSectionDialog() }
         // 头部由列表绑定后才创建，需在此补应用主题色，否则冷启动时分类按钮保持默认色
@@ -1510,7 +1510,7 @@ class MineFragment : Fragment() {
         val favCover: ImageView = v.findViewById(R.id.fav_cover)
         val favCount: TextView = v.findViewById(R.id.fav_count)
         val favPlay: ImageButton = v.findViewById(R.id.fav_play)
-        val settingsRow: View = v.findViewById(R.id.row_settings)
+        val settingsButton: ImageButton = v.findViewById(R.id.btn_settings)
         val sectionButton: MaterialButton = v.findViewById(R.id.btn_library_section)
     }
 

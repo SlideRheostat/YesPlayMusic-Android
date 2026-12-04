@@ -26,6 +26,7 @@ import com.litemusic.Parser
 import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
+import com.litemusic.ui.LikedStore
 import com.litemusic.ui.PlayerActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -49,6 +50,8 @@ class PlayerService : Service() {
         const val ACTION_PREV = "litemusic.PREV"
         const val ACTION_NEXT = "litemusic.NEXT"
         const val ACTION_STOP = "litemusic.STOP"
+        /** 小组件红心：收藏/取消收藏当前歌曲 */
+        const val ACTION_LIKE = "litemusic.LIKE"
         const val MODE_ORDER = 0
         const val MODE_LOOP_ONE = 1
         const val MODE_SHUFFLE = 2
@@ -86,6 +89,23 @@ class PlayerService : Service() {
                 PlayerCompat26.startForegroundService(ctx, i)
             } else {
                 ctx.startService(i)
+            }
+        }
+
+        /**
+         * 以指定动作拉起服务（小组件广播使用）。
+         * Android 8+ 必须走 startForegroundService，服务在 onCreate 中立即转为前台，
+         * 否则桌面进程在后台 startService 会抛异常。
+         */
+        fun startWithAction(ctx: Context, action: String) {
+            try {
+                val i = Intent(ctx, PlayerService::class.java).setAction(action)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    PlayerCompat26.startForegroundService(ctx, i)
+                } else {
+                    ctx.startService(i)
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -217,6 +237,8 @@ class PlayerService : Service() {
             setQueue(it.first, it.second, pendingCached)
             pendingCached = false
         }
+        // 服务被小组件拉起时，立即把上次会话/空状态同步到小组件
+        PlayerWidget.update(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -234,8 +256,16 @@ class PlayerService : Service() {
                 }
             }
             ACTION_PAUSE -> pause()
-            ACTION_PREV -> prev()
-            ACTION_NEXT -> next()
+            ACTION_PREV -> {
+                // 服务刚被拉起（队列为空）时先恢复上次会话，否则“上一首”不会有反应
+                if (queue.isEmpty()) restoreSession()
+                prev()
+            }
+            ACTION_NEXT -> {
+                if (queue.isEmpty()) restoreSession()
+                next()
+            }
+            ACTION_LIKE -> toggleLikeCurrent()
             ACTION_STOP -> {
                 stoppedByUser = true
                 clearSession()
@@ -284,6 +314,8 @@ class PlayerService : Service() {
         }
         session21 = null
         instance = null
+        // 服务结束时把会话快照同步到小组件，桌面仍能显示上次播放的歌曲
+        PlayerWidget.update(this)
         super.onDestroy()
     }
 
@@ -695,6 +727,22 @@ class PlayerService : Service() {
         for (l in listenerSnapshot()) l.onPlayStateChanged(playing)
         updateSessionState()
         updateNotif()
+        // 播放/暂停、切歌都会经过这里，小组件随播放器状态同步
+        PlayerWidget.update(this)
+    }
+
+    /** 小组件红心：收藏/取消收藏当前歌曲，结果同步回小组件 */
+    private fun toggleLikeCurrent() {
+        val song = currentSong ?: return
+        if (!Prefs.loggedIn) {
+            Toast.makeText(this, R.string.not_logged_in, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val now = !LikedStore.contains(song.id)
+        Api.like(song.id, now) { r ->
+            if (r.isSuccess) LikedStore.setLiked(song.id, now)
+            PlayerWidget.update(this)
+        }
     }
 
     // ---------- 系统媒体会话 ----------

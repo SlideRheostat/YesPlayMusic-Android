@@ -1,5 +1,6 @@
 package com.litemusic.ui
 
+import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.ContentValues
 import android.content.pm.PackageManager
@@ -39,6 +40,7 @@ import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
+import com.litemusic.player.PlayerWidget
 
 class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
 
@@ -77,9 +79,21 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private var lyricLoading = false
     private lateinit var lyricEmpty: TextView
 
+    /** 自定义主题色：当前歌词行强调色；其余歌词行使用 onSurface */
+    private var accentColor = 0
+    private var lyricMainColor = 0
+    private var lyricTransColor = 0
+
+    /** 从小组件进入时服务可能已被回收：等待服务拉起的重试次数 */
+    private var waitingRestore = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_player)
+
+        accentColor = ThemeAccent.primary(this)
+        lyricMainColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
+        lyricTransColor = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
 
         cover = findViewById(R.id.cover)
         lyricScroll = findViewById(R.id.lyric_scroll)
@@ -111,6 +125,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         btnTrans.setOnClickListener { onTransClick() }
         updateTransBtn()
         syncLyricVisibility()
+        setupLyricArea()
         // 点击歌手名进入歌手主页（多歌手时弹出选择）
         songArtist.setOnClickListener {
             PlayerService.instance?.currentSong?.let { ArtistActivity.openFromSong(this, it) }
@@ -158,19 +173,50 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         PlayerService.addListener(this)
         val s = PlayerService.instance
         if (s == null) {
-            finish()
+            // 没有播放会话时不必拉起服务，直接退出
+            if (Prefs.session.isEmpty()) {
+                finish()
+                return
+            }
+            // 从桌面小组件直接进入时服务可能已被系统回收：拉起服务并短暂等待
+            waitingRestore = 3
+            PlayerService.startWithAction(this, PlayerService.ACTION_RESUME)
+            bindWhenServiceReady()
             return
         }
+        bindFromService(s)
+    }
+
+    private fun bindFromService(s: PlayerService) {
         bindSong(s.currentSong)
         syncPlaybackPosition(s)
         setPlayIcon(s.playing, animate = false)
         updateModeIcon(s.mode)
     }
 
+    /** 服务尚未就绪时的短轮询；仍然拿不到当前歌曲则退出播放页 */
+    private fun bindWhenServiceReady() {
+        if (waitingRestore <= 0) {
+            if (PlayerService.instance?.currentSong == null) finish()
+            return
+        }
+        waitingRestore--
+        window.decorView.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            val s = PlayerService.instance
+            if (s?.currentSong != null) bindFromService(s) else bindWhenServiceReady()
+        }, 250)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        // Android 4.x 在弹窗/通知栏过后状态栏会重新出现，重新获得焦点时补一次全屏
-        if (hasFocus && Build.VERSION.SDK_INT < 21) applyPlayerWindow()
+        if (!hasFocus) return
+        // 旧版本从弹窗（如“译”）返回时系统会恢复状态栏，而窗口标记仍是全屏，
+        // 仅比较 systemUiVisibility 会跳过重新应用；这里统一重设一次。
+        applyPlayerWindow()
+        if (Build.VERSION.SDK_INT < 21) {
+            window.decorView.postDelayed({ if (hasWindowFocus()) applyPlayerWindow() }, 120)
+        }
     }
 
     override fun onStop() {
@@ -187,11 +233,16 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         }
         val fullscreen = Prefs.playerFullscreen && isLand
         if (Build.VERSION.SDK_INT < 21) {
-            // Android 4.x 没有 WindowInsetsController，需用 systemUiVisibility 隐藏状态栏
-            val flags = if (fullscreen) View.SYSTEM_UI_FLAG_FULLSCREEN else 0
-            if (window.decorView.systemUiVisibility != flags) {
-                window.decorView.systemUiVisibility = flags
+            // Android 4.x 没有 WindowInsetsController：窗口标记 + systemUiVisibility 双重控制。
+            // 弹窗关闭后系统会恢复状态栏，而窗口标记不会变；addFlags/clearFlags 每次都会
+            // 触发窗口属性重新下发，这是旧版本能可靠恢复全屏的关键。
+            if (fullscreen) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
             }
+            window.decorView.systemUiVisibility =
+                if (fullscreen) View.SYSTEM_UI_FLAG_FULLSCREEN else View.SYSTEM_UI_FLAG_VISIBLE
         } else {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             controller.systemBarsBehavior =
@@ -274,16 +325,16 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         val density = resources.displayMetrics.density
         val padH = (18 * density).toInt()
         val padV = (12 * density).toInt()
-        val mainColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
-        val transColor = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
+        val mainColor = lyricMainColor
+        val transColor = lyricTransColor
         for (line in lyrics) {
             val row = LinearLayout(this)
             row.orientation = LinearLayout.VERTICAL
             row.gravity = Gravity.CENTER_HORIZONTAL
             row.setPadding(padH, padV, padH, padV)
-            row.alpha = 0.58f
-            row.scaleX = 0.95f
-            row.scaleY = 0.95f
+            row.alpha = 0.45f
+            row.scaleX = 0.90f
+            row.scaleY = 0.90f
             val main = TextView(this)
             main.gravity = Gravity.CENTER
             main.maxLines = 2
@@ -346,6 +397,33 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             btnTrans.visibility = if (lyricShown && hasAux) View.VISIBLE else View.GONE
         }
         updateLyricEmpty()
+        applyLyricMargins()
+    }
+
+    /**
+     * 竖屏播放页把控制区移到了封面正下方，歌词因此需要让出底部控制区的高度，
+     * 否则最后几行会滚到按钮下面。
+     */
+    private fun setupLyricArea() {
+        val bottom = findViewById<View>(R.id.player_bottom) ?: return
+        bottom.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyLyricMargins()
+        }
+    }
+
+    private fun applyLyricMargins() {
+        if (isLand) return
+        val bottom = findViewById<View>(R.id.player_bottom) ?: return
+        val margin = if (lyricShown) bottom.height else 0
+        bindBottomMargin(lyricScroll, margin)
+        bindBottomMargin(lyricEmpty, margin)
+    }
+
+    private fun bindBottomMargin(v: View, margin: Int) {
+        val lp = v.layoutParams as? android.view.ViewGroup.MarginLayoutParams ?: return
+        if (lp.bottomMargin == margin) return
+        lp.bottomMargin = margin
+        v.layoutParams = lp
     }
 
     /** 日语歌：翻译与注音二选一；非日语歌：直接切换中文翻译显示 */
@@ -429,6 +507,8 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         Api.like(song.id, now) { r ->
             if (r.isSuccess) {
                 LikedStore.setLiked(song.id, now)
+                // 同步桌面小组件的红心状态
+                PlayerWidget.update(this)
                 // 回调期间可能已切歌/退出，只有仍展示这首歌时才更新按钮状态
                 val s2 = PlayerService.instance
                 if (!isFinishing && !isDestroyed && s2?.currentSong?.id == song.id) {
@@ -759,16 +839,53 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         }
     }
 
-    /** 高亮：active 行放大到 1.0 / 透明度 0.88，其余缩到 0.95 / 0.58（源码同款曲线） */
+    /**
+     * 高亮：当前行放大到 1.06、完全不透明并使用自定义主题色；
+     * 其余行缩到 0.90、透明度 0.45，形成明显的亮度层次。
+     * 当前行的翻译/注音与主歌词一起使用主题色强调。
+     */
     private fun setLineActive(idx: Int, active: Boolean) {
         val row = lyricRows.getOrNull(idx) ?: return
-        val s = if (active) 1f else 0.95f
+        animateLyricColors(row, active)
+        val s = if (active) 1.06f else 0.90f
         row.animate()
             .scaleX(s).scaleY(s)
-            .alpha(if (active) 0.88f else 0.58f)
+            .alpha(if (active) 1f else 0.45f)
             .setDuration(300)
             .setInterpolator(emphasizedDecelerate())
             .start()
+    }
+
+    /**
+     * 歌词颜色渐变：主题色与常规文字色之间的切换与缩放同步（300ms）。
+     * 上一行退场与下一行入场同时进行，避免颜色瞬间跳变。
+     */
+    private fun animateLyricColors(row: LinearLayout, active: Boolean) {
+        val main = row.getChildAt(0) as? TextView ?: return
+        val trans = row.getChildAt(1) as? TextView
+        // 同一行被连续触发时（快速切歌/拖动进度）先取消上一次颜色动画
+        (main.tag as? ValueAnimator)?.cancel()
+
+        val mainFrom = main.currentTextColor
+        val mainTo = if (active) accentColor else lyricMainColor
+        val transFrom = trans?.currentTextColor ?: 0
+        val transTo = if (active) accentColor else lyricTransColor
+        if (mainFrom == mainTo && transFrom == transTo) return
+
+        val evaluator = ArgbEvaluator()
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 300
+            interpolator = emphasizedDecelerate()
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                main.setTextColor(evaluator.evaluate(f, mainFrom, mainTo) as Int)
+                if (trans != null) {
+                    trans.setTextColor(evaluator.evaluate(f, transFrom, transTo) as Int)
+                }
+            }
+        }
+        main.tag = anim
+        anim.start()
     }
 
     /** 当前行滚动到视口中央；目标限制在 [0, 最大可滚距离]，横竖屏一致的触顶/触底行为 */

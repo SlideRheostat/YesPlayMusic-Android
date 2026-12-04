@@ -64,6 +64,19 @@
             android:name=".ui.AboutActivity"
             android:exported="false" />
 
+        <!-- 桌面/负一屏播放器小组件 -->
+        <receiver
+            android:name=".player.PlayerWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/player_widget_info" />
+        </receiver>
+
         <service
             android:name=".player.PlayerService"
             android:exported="false"

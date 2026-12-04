@@ -35,6 +35,8 @@ data class Playlist(
     val history: Boolean = false,
     /** 创建者用户 id（用于区分自建/收藏歌单） */
     val creatorId: Long = 0L,
+    /** 专辑类型（专辑 / 精选集 / EP/Single / EP / Single），由歌手专辑接口返回 */
+    val albumType: String = "",
 )
 
 data class LyricLine(val time: Long, val text: String, val trans: String? = null, val roma: String? = null)

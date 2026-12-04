@@ -30,6 +30,9 @@ object ApiClient {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36"
     /** iPhone 客户端 UA：eapi 通道伪装客户端版本，官方升级后需同步更新 */
     private const val UA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
+    /** Android 客户端 UA：与官方 9.5.61 版本一致，敏感写操作使用 */
+    private const val UA_ANDROID =
+        "NeteaseMusic/9.5.61.260802021928(9005061);Dalvik/2.1.0 (Linux; U; Android 12; HBN-AL00 Build/cd737a2.0)"
     /** 官方 playlist_subscribe 模块收藏时强制携带的反作弊 token（NeteaseCloudMusicApi config.json），可能随官方轮换失效 */
     private const val CHECK_TOKEN =
         "9ca17ae2e6ffcda170e2e6ee8af14fbabdb988f225b3868eb2c15a879b9a83d274a790ac8ff54a97b889d5d42af0feaec3b92af58cff99c470a7eafd88f75e839a9ea7c14e909da883e83fb692a3abdb6b92adee9e"
@@ -58,6 +61,31 @@ object ApiClient {
                 Result.failure(e)
             }
             main.post { cb(result) }
+        }
+    }
+
+    /** eapi 的 Android 客户端通道：部分敏感写接口只接受官方 Android 客户端的头部 */
+    fun getAndroid(path: String, data: JSONObject, cb: (Result<JSONObject>) -> Unit) {
+        executor.execute {
+            val result = try {
+                Result.success(doRequest(path, data, null, android = true))
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+            main.post { cb(result) }
+        }
+    }
+
+    /**
+     * 会话预热：先请求一次 eapi 账号接口，让服务端下发 NMTID / csrf 等设备 Cookie。
+     * 登录与关注等敏感操作前调用，可降低 -460/-462 这类风控错误。
+     */
+    fun warmSession() {
+        executor.execute {
+            try {
+                doRequest("w/nuser/account/get", JSONObject())
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -164,7 +192,7 @@ object ApiClient {
             val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
             val text = String(bytes, Charsets.UTF_8)
             if (text.isEmpty()) throw ApiException(-3, "空响应")
-            val result = JSONObject(text)
+            val result = parseJson(text)
             val bizCode = result.optInt("code", 200)
             if (bizCode != 200) {
                 throw ApiException(
@@ -207,7 +235,7 @@ object ApiClient {
             val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
             val text = String(bytes, Charsets.UTF_8)
             if (text.isEmpty()) throw ApiException(-3, "空响应")
-            return checkCode(JSONObject(text))
+            return checkCode(parseJson(text))
         } finally {
             conn.disconnect()
         }
@@ -233,10 +261,10 @@ object ApiClient {
      * 而 eapi（interface3，iPhone 客户端通道）稳定可用。
      * weapi 失败要么走内置的会话恢复（doRequestWeapi 内部），要么直接把真实错误透出。
      */
-    fun getWeapi(path: String, data: JSONObject, cb: (Result<JSONObject>) -> Unit) {
+    fun getWeapi(path: String, data: JSONObject, anonymous: Boolean = false, cb: (Result<JSONObject>) -> Unit) {
         executor.execute {
             val result = try {
-                Result.success(doRequestWeapi(path, JSONObject(data.toString())))
+                Result.success(doRequestWeapi(path, JSONObject(data.toString()), anonymous))
             } catch (e: Throwable) {
                 Log.w(TAG, "weapi failed path=$path code=${(e as? ApiException)?.code} msg=${e.message}")
                 Result.failure(e)
@@ -260,7 +288,10 @@ object ApiClient {
      * 小线程池下并发进入会导致 csrf 刷新竞争，这里串行化 weapi 请求。
      */
     @Synchronized
-    private fun doRequestWeapi(path: String, data: JSONObject): JSONObject {
+    private fun doRequestWeapi(path: String, data: JSONObject, anonymous: Boolean = false): JSONObject {
+        // 匿名注册必须使用无 Cookie 的裸会话，否则本地伪造的 MUSIC_A 会被服务端拒绝，
+        // 导致拿不到服务端 NMTID（后续登录会被判 -462 安全验证）
+        if (anonymous) return postWeapi(path, data, anonymous = true)
         // weapi 写操作要求 Cookie 中的 __csrf 与表单 csrf_token 一致；缺失时先补齐会话
         ensureCsrf()
         return try {
@@ -271,8 +302,13 @@ object ApiClient {
                 (e.message?.contains("登录状态已过期") == true) ||
                 (e.message?.contains("风险") == true)
             if (recoverable && path != "w/nuser/account/get" && allowRecovery()) {
-                if (Prefs.csrf.isEmpty()) seedSiteCookies()
-                if (refreshCsrf()) postWeapi(path, data) else throw e
+                // 旧的 __csrf 可能既非空又与当前会话不匹配；先清掉再重新种，
+                // 否则 seedSiteCookies 会带着旧 csrf 请求，服务端不会下发新值，
+                // 写操作就会一直返回空响应。
+                Prefs.csrf = ""
+                seedSiteCookies()
+                if (Prefs.csrf.isEmpty()) refreshCsrf()
+                postWeapi(path, data)
             } else {
                 throw e
             }
@@ -323,8 +359,8 @@ object ApiClient {
         }
     }
 
-    private fun postWeapi(path: String, data: JSONObject): JSONObject {
-        data.put("csrf_token", Prefs.csrf)
+    private fun postWeapi(path: String, data: JSONObject, anonymous: Boolean = false): JSONObject {
+        data.put("csrf_token", if (anonymous) "" else Prefs.csrf)
         data.put("e_r", false)
         val (params, encSecKey) = Weapi.encrypt(data.toString())
         val body = "params=" + URLEncoder.encode(params, "UTF-8") +
@@ -338,8 +374,10 @@ object ApiClient {
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             setRequestProperty("User-Agent", WEAPI_UA)
             setRequestProperty("Referer", "https://music.163.com/")
-            val cookie = Prefs.weapiCookieHeader()
-            if (cookie.isNotEmpty()) setRequestProperty("Cookie", cookie)
+            if (!anonymous) {
+                val cookie = Prefs.weapiCookieHeader()
+                if (cookie.isNotEmpty()) setRequestProperty("Cookie", cookie)
+            }
         }
 
         try {
@@ -350,7 +388,7 @@ object ApiClient {
             captureCookies(conn, acceptCsrf = true)
             val text = String(bytes, Charsets.UTF_8)
             if (text.isEmpty()) throw ApiException(-3, "空响应")
-            return checkCode(JSONObject(text))
+            return checkCode(parseJson(text))
         } finally {
             conn.disconnect()
         }
@@ -359,24 +397,74 @@ object ApiClient {
     private fun checkCode(json: JSONObject): JSONObject {
         val code = json.optInt("code", 200)
         if (code != 200 && code != 201 && code != 800 && code != 801 && code != 802 && code != 803 && code != 302) {
-            throw ApiException(code, json.optString("message").ifEmpty { json.optString("msg") }.ifEmpty { "接口错误($code)" })
+            throw ApiException(code, errorText(json, code))
         }
         return json
     }
 
-    private fun doRequest(path: String, data: JSONObject, antiCheatToken: String? = null): JSONObject {
+    /** 服务端错误文案：过滤 JSON null / undefined，并带上错误码，避免界面只显示 "null" */
+    private fun errorText(json: JSONObject, code: Int): String {
+        val candidates = listOf(
+            json.optString("message").trim(),
+            json.optString("msg").trim(),
+        )
+        val text = candidates.firstOrNull {
+            it.isNotEmpty() &&
+                !it.equals("null", true) &&
+                !it.equals("undefined", true)
+        }
+        return text ?: "接口错误($code)"
+    }
+
+    /**
+     * 解析响应体。被风控或网关拦截时服务器会直接返回 HTML 页面，
+     * 直接 JSONObject 会抛出 "Value <html> ... cannot be converted to JSONObject"，
+     * 这里统一转换成可读错误，避免把解析异常暴露给界面。
+     */
+    private fun parseJson(text: String): JSONObject {
+        if (!text.trimStart().startsWith("{")) {
+            throw ApiException(-5, "服务器返回异常，请稍后重试")
+        }
+        return try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            throw ApiException(-5, "服务器返回异常，请稍后重试")
+        }
+    }
+
+    private fun doRequest(
+        path: String,
+        data: JSONObject,
+        antiCheatToken: String? = null,
+        android: Boolean = false,
+    ): JSONObject {
         val header = JSONObject()
-        header.put("osver", "16.2")
-        header.put("deviceId", Prefs.deviceId)
-        header.put("os", "iphone")
-        header.put("appver", "9.0.90")
-        header.put("versioncode", "140")
-        header.put("mobilename", "iPhone 13 Pro")
-        header.put("buildver", (System.currentTimeMillis() / 1000).toString())
-        header.put("resolution", "1080x1920")
-        header.put("__csrf", Prefs.csrf)
-        header.put("channel", "distribution")
+        if (android) {
+            header.put("osver", "12")
+            header.put("deviceId", Prefs.deviceId)
+            header.put("os", "android")
+            header.put("appver", "9.5.61")
+            header.put("versioncode", "9005061")
+            header.put("mobilename", "HBN-AL00")
+            header.put("buildver", (System.currentTimeMillis() / 1000).toString())
+            header.put("resolution", "1080x2400")
+            header.put("__csrf", Prefs.csrf)
+            header.put("channel", "netease")
+        } else {
+            header.put("osver", "16.2")
+            header.put("deviceId", Prefs.deviceId)
+            header.put("os", "iphone")
+            header.put("appver", "9.0.90")
+            header.put("versioncode", "140")
+            header.put("mobilename", "iPhone 13 Pro")
+            header.put("buildver", (System.currentTimeMillis() / 1000).toString())
+            header.put("resolution", "1080x1920")
+            header.put("__csrf", Prefs.csrf)
+            header.put("channel", "distribution")
+        }
         header.put("requestId", "${System.currentTimeMillis()}_${(Math.random() * 1000).toInt()}")
+        // 官方 eapi 请求会携带 NMTID（服务端下发的设备令牌），写操作的风控会用到
+        header.put("NMTID", Prefs.nmtidHeader)
         if (!antiCheatToken.isNullOrEmpty()) header.put("X-antiCheatToken", antiCheatToken)
         if (Prefs.loggedIn) {
             header.put("MUSIC_U", Prefs.musicU)
@@ -397,7 +485,7 @@ object ApiClient {
             readTimeout = 20_000
             doOutput = true
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            setRequestProperty("User-Agent", UA)
+            setRequestProperty("User-Agent", if (android) UA_ANDROID else UA)
             setRequestProperty("Referer", "https://music.163.com/")
             val cookieStr = header.keys().asSequence()
                 .joinToString("; ") { k ->
@@ -412,8 +500,9 @@ object ApiClient {
             val code = conn.responseCode
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
             val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
-            // eapi(interface3) 域下发的 __csrf 与 web 会话不绑定，只认 music.163.com 的
-            captureCookies(conn, acceptCsrf = false)
+            // eapi(interface3) 域下发的 __csrf 与 web 会话不绑定，只认 music.163.com 的；
+            // 但仍接收登录/账号接口下发的 csrf，供 weapi 写操作在无 web 会话时兜底使用
+            captureCookies(conn, acceptCsrf = true)
             var text = String(bytes, Charsets.UTF_8)
             if (text.isEmpty()) throw ApiException(-3, "空响应")
             // 若服务器仍返回密文（非 '{' 开头），尝试解密
@@ -424,7 +513,7 @@ object ApiClient {
                     throw ApiException(-4, "响应解析失败")
                 }
             }
-            return checkCode(JSONObject(text))
+            return checkCode(parseJson(text))
         } finally {
             conn.disconnect()
         }

@@ -27,7 +27,8 @@
 - 搜索单曲、歌单、专辑、艺人
 - 搜索范围筛选：全站 / 我喜欢的音乐 / 收藏的歌单 / 收藏的专辑
 - 歌单详情、专辑详情、艺人主页
-- 艺人关注 / 取消关注
+- 艺人关注 / 取消关注（横竖屏统一的空心/实心状态按钮）
+- 艺人页分类：热门歌曲（12 首）、所有专辑、EP 和单曲；横屏头部滚动时头像缩小滑入顶栏
 - 歌单、专辑收藏 / 取消收藏
 
 ### 播放
@@ -39,16 +40,19 @@
 - 音频焦点管理
 - 播放失败自动跳过，连续失败保护
 - 音频磁盘缓存，按音质分键，LRU 淘汰
+- 桌面 / 负一屏播放器小组件：圆角封面、歌名歌手、上一首/播放暂停/下一首/喜欢
 
 ### 歌词
 - LRC 解析，支持一行多时间标签
 - 中文翻译 / 日语罗马音转平假名注音（二选一显示）
 - 当前行高亮、自动滚动
+- 当前歌词行使用自定义主题色强调，切换行时颜色渐变过渡；翻译/注音同步强调
 - 歌词字号设置
 - 横屏时封面、歌词、控制同屏显示
 
 ### 账号
 - 网易云 App 扫码登录
+- 手机号 + 短信验证码登录（国家/地区代码、60 秒倒计时，与扫码登录可切换）
 - 登录态、Cookie、用户资料持久化
 - 红心歌曲同步
 
@@ -57,7 +61,7 @@
 - 跟随系统 / 浅色 / 深色模式
 - 竖屏 Navigation Bar，横屏 Navigation Rail
 - 横屏「我的」音乐库布局：账号栏 + 我喜欢的音乐卡片 + 两列歌曲网格 + 歌单/专辑/艺人/排行切换条（点击或拖拽切换，内容与指示条同步跟手滚动，点击后吸顶）
-- 竖屏「我的」音乐库：设置下方左对齐的分类选择器，弹窗切换歌单/专辑/艺人/排行
+- 竖屏「我的」音乐库：分类选择器与设置图标同一行，弹窗切换歌单/专辑/艺人/排行
 - 历史记录：最近 50 首不重复歌曲作为私人歌单排在歌单最后，支持搜索与专属封面
 - 搜索历史：最近 50 个关键词以横向小按钮展示，点击可再次搜索
 - 「我喜欢的音乐」与「每日推荐」使用第一首歌的封面
@@ -114,7 +118,7 @@ com.google.zxing:core:3.5.3
 ## 项目结构
 
 ```text
-LiteMusicAndroid/
+YesPlayMusic-Android/
 ├── app/
 │   ├── build.gradle.kts
 │   └── src/main/
@@ -133,6 +137,8 @@ LiteMusicAndroid/
 │       │   ├── Kana.kt                罗马音转平假名
 │       │   ├── player/
 │       │   │   ├── PlayerService.kt   播放服务、队列、通知、媒体会话
+│       │   │   ├── PlayerWidget.kt     桌面小组件 RemoteViews 渲染
+│       │   │   ├── PlayerWidgetProvider.kt 小组件广播与刷新
 │       │   │   ├── PlayerCompat21.kt  API 21+ 专属实现隔离
 │       │   │   ├── PlayerCompat26.kt  API 26+ 通知渠道/前台服务隔离
 │       │   │   ├── PlayerCompat29.kt  API 29+ 前台服务类型隔离
@@ -143,6 +149,7 @@ LiteMusicAndroid/
 │       │       ├── SearchFragment.kt
 │       │       ├── MineFragment.kt
 │       │       ├── PlayerActivity.kt
+│       │       ├── PlayerContentLayout.kt 竖屏封面/控制区垂直居中
 │       │       ├── PlaylistActivity.kt
 │       │       ├── ArtistActivity.kt
 │       │       ├── LoginActivity.kt
@@ -160,6 +167,7 @@ LiteMusicAndroid/
 │       └── res/
 │           ├── layout/                竖屏布局
 │           ├── layout-land/           横屏布局
+│           ├── xml/player_widget_info.xml 小组件声明
 │           ├── values/                M3 浅色主题
 │           ├── values-night/          M3 深色主题
 │           ├── drawable/
@@ -196,11 +204,11 @@ UI 层
 
 | 通道 | 用途 |
 |---|---|
-| eapi | 常规业务接口、登录、搜索、收藏 |
-| weapi | 会话恢复及部分接口回退 |
-| linuxapi | 关注艺人等敏感写操作 |
+| eapi | 常规业务接口、搜索、播放地址、部分写操作 |
+| weapi | 手机号登录、匿名注册、关注艺人、收藏/歌单写操作与回退 |
+| linuxapi | 敏感写操作的最终兜底 |
 
-`ApiClient` 统一处理加密、Cookie、登录态、风控错误和会话恢复。
+`ApiClient` 统一处理加密、Cookie、登录态、风控错误与会话恢复；weapi 的 RSA 使用官方同款**无填充**模式。
 
 ### 播放数据流
 
@@ -235,7 +243,7 @@ UI 层
 
 ### 配置 SDK
 
-在 `LiteMusicAndroid/local.properties` 中配置：
+在 `YesPlayMusic-Android/local.properties` 中配置：
 
 ```properties
 sdk.dir=C\:\\Users\\<用户名>\\AppData\\Local\\Android\\Sdk
@@ -243,7 +251,7 @@ sdk.dir=C\:\\Users\\<用户名>\\AppData\\Local\\Android\\Sdk
 
 ### 构建 Debug APK
 
-使用 Android Studio 打开 `LiteMusicAndroid` 目录，或使用仓库自带的 Wrapper：
+使用 Android Studio 打开 `YesPlayMusic-Android` 目录，或使用仓库自带的 Wrapper：
 
 ```bash
 ./gradlew :app:assembleDebug
@@ -257,8 +265,8 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ### 版本信息
 
-- `versionName`: 3.6.25
-- `versionCode`: 114
+- `versionName`: 3.7.0
+- `versionCode`: 132
 - `applicationId`: `com.yesplaymusic.mobile`
 - 源码 namespace: `com.litemusic`
 
@@ -268,7 +276,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 1. 安装并打开应用。
 2. 在“我的”页点击登录。
-3. 使用网易云音乐 App 扫描二维码登录。
+3. 使用网易云音乐 App 扫描二维码，或切换到“手机号登录”输入手机号与短信验证码。
 4. 登录后可同步红心歌曲、收藏歌单、收藏专辑和关注艺人。
 
 未登录状态下仍可浏览推荐内容与搜索，但 VIP / 付费歌曲可能无法播放。

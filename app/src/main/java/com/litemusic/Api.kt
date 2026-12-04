@@ -481,6 +481,7 @@ object Api {
                             playCount = 0,
                             trackCount = o.optInt("size"),
                             subtitle = yearOf(o.optLong("publishTime")),
+                            albumType = o.optString("type"),
                         )
                         if (p.id > 0) all.add(p)
                     }
@@ -567,16 +568,43 @@ object Api {
         }
     }
 
-    /** 关注/取消关注艺人（官方 artist_sub：artistId + artistIds='[id]'）。
-     *  关注/取关均为敏感写操作：统一走 linuxapi（官方 Linux 桌面端通道，风控最宽松）。
-     *  eapi 的 artist/sub 路由无官方支持（关注会被风控提示"网络环境存在风险"，
-     *  取关返回 200 但不改变状态）；weapi 在该网络下 POST 返回 200 空响应。 */
+    /**
+     * 关注/取消关注艺人。
+     * 官方 API 模块（@neteasecloudmusicapienhanced/api artist_sub）的请求为：
+     *   POST /weapi/artist/sub  { artistId: id, artistIds: '[id]', csrf_token }
+     * 参数 id 在模块里来自 query，是字符串；这里统一用字符串，避免数字类型被服务端拒绝。
+     * 通道顺序：eapi（官方客户端写接口）→ weapi（带 csrf）→ linuxapi（兜底）。
+     */
     fun artistSub(id: Long, sub: Boolean, cb: (Result<Boolean>) -> Unit) {
         val d = JSONObject()
-        d.put("artistId", id)
-        d.put("artistIds", "[$id]")
-        ApiClient.getLinuxApi(if (sub) "artist/sub" else "artist/unsub", d) { r ->
-            cb(r.map { true })
+            .put("artistId", id.toString())
+            .put("artistIds", "[$id]")
+            .put("id", id.toString())
+            .put("t", if (sub) "1" else "0")
+        val path = if (sub) "artist/sub" else "artist/unsub"
+        // 1) 官方 Android 客户端 eapi；2) weapi（带 csrf）；3) iPhone eapi 兜底
+        ApiClient.getAndroid(path, JSONObject(d.toString())) { r1 ->
+            if (r1.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.getWeapi(path, JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess) {
+                        cb(Result.success(true))
+                    } else {
+                        ApiClient.get(path, JSONObject(d.toString())) { r3 ->
+                            if (r3.isSuccess) {
+                                cb(Result.success(true))
+                            } else {
+                                cb(Result.failure(
+                                    r1.exceptionOrNull()
+                                        ?: r3.exceptionOrNull()
+                                        ?: ApiException(-1, "关注失败")
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -619,27 +647,30 @@ object Api {
         }
     }
 
-    /** 新建歌单，返回新歌单 id（linuxapi 风控最宽松，失败依次回退 eapi / weapi） */
+    /** 新建歌单（官方 playlist_create 参数：name/privacy/type；eapi → weapi → linuxapi） */
     fun createPlaylist(name: String, cb: (Result<Long>) -> Unit) {
-        val d = JSONObject().put("name", name).put("privacy", 0)
+        val d = JSONObject()
+            .put("name", name)
+            .put("privacy", "0")
+            .put("type", "NORMAL")
         val parse: (JSONObject) -> Long = { json ->
             val id = json.optLong("id", json.optJSONObject("playlist")?.optLong("id", 0) ?: 0)
             if (id <= 0) throw ApiException(-7, "创建歌单失败")
             id
         }
-        ApiClient.getLinuxApi("playlist/create", JSONObject(d.toString())) { r ->
+        ApiClient.get("playlist/create", JSONObject(d.toString())) { r ->
             if (r.isSuccess) {
                 Result.runCatching { parse(r.getOrThrow()) }
                     .onSuccess { cb(Result.success(it)) }
                     .onFailure { cb(Result.failure(it)) }
             } else {
-                ApiClient.get("playlist/create", JSONObject(d.toString())) { r2 ->
+                ApiClient.getWeapi("playlist/create", JSONObject(d.toString())) { r2 ->
                     if (r2.isSuccess) {
                         Result.runCatching { parse(r2.getOrThrow()) }
                             .onSuccess { cb(Result.success(it)) }
                             .onFailure { cb(Result.failure(it)) }
                     } else {
-                        ApiClient.getWeapi("playlist/create", JSONObject(d.toString())) { r3 ->
+                        ApiClient.getLinuxApi("playlist/create", JSONObject(d.toString())) { r3 ->
                             cb(r3.map(parse))
                         }
                     }
@@ -648,26 +679,26 @@ object Api {
         }
     }
 
-    /** 把歌曲添加到指定歌单（linuxapi 优先，依次回退 eapi / weapi；重复添加视为成功） */
+    /** 把歌曲添加到指定歌单（官方 playlist_tracks：eapi，重复添加视为成功） */
     fun addSongToPlaylist(pid: Long, songId: Long, cb: (Result<Boolean>) -> Unit) {
         val d = JSONObject()
             .put("op", "add")
             .put("pid", pid)
             .put("trackIds", "[$songId]")
-            .put("imme", true)
+            .put("imme", "true")
         // 服务端对重复歌曲返回 502「歌单内歌曲重复」，对用户而言目标已达成
         val duplicated: (Throwable?) -> Boolean = { e ->
             (e as? ApiException)?.code == 502 || (e?.message?.contains("重复") == true)
         }
-        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
+        ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
             if (r.isSuccess || duplicated(r.exceptionOrNull())) {
                 cb(Result.success(true))
             } else {
-                ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
+                ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
                     if (r2.isSuccess || duplicated(r2.exceptionOrNull())) {
                         cb(Result.success(true))
                     } else {
-                        ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
+                        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
                             cb(r3.map { true })
                         }
                     }
@@ -676,18 +707,21 @@ object Api {
         }
     }
 
-    /** 删除自建歌单（linuxapi 优先，失败依次回退 eapi / weapi） */
+    /**
+     * 删除自建歌单。
+     * 官方 playlist_delete 模块使用 /api/playlist/remove + ids='[id]'（不是 playlist/delete）
+     */
     fun deletePlaylist(pid: Long, cb: (Result<Boolean>) -> Unit) {
-        val d = JSONObject().put("pid", pid)
-        ApiClient.getLinuxApi("playlist/delete", JSONObject(d.toString())) { r ->
+        val d = JSONObject().put("ids", "[$pid]")
+        ApiClient.get("playlist/remove", JSONObject(d.toString())) { r ->
             if (r.isSuccess) {
                 cb(Result.success(true))
             } else {
-                ApiClient.get("playlist/delete", JSONObject(d.toString())) { r2 ->
+                ApiClient.getWeapi("playlist/remove", JSONObject(d.toString())) { r2 ->
                     if (r2.isSuccess) {
                         cb(Result.success(true))
                     } else {
-                        ApiClient.getWeapi("playlist/delete", JSONObject(d.toString())) { r3 ->
+                        ApiClient.getLinuxApi("playlist/remove", JSONObject(d.toString())) { r3 ->
                             cb(r3.map { true })
                         }
                     }
@@ -696,21 +730,22 @@ object Api {
         }
     }
 
-    /** 从自建歌单中移除歌曲（op=del） */
+    /** 从自建歌单中移除歌曲（官方 playlist_tracks：op=del，eapi → weapi → linuxapi） */
     fun removeSongFromPlaylist(pid: Long, songId: Long, cb: (Result<Boolean>) -> Unit) {
         val d = JSONObject()
             .put("op", "del")
             .put("pid", pid)
             .put("trackIds", "[$songId]")
-        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
+            .put("imme", "true")
+        ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r ->
             if (r.isSuccess) {
                 cb(Result.success(true))
             } else {
-                ApiClient.get("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
+                ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r2 ->
                     if (r2.isSuccess) {
                         cb(Result.success(true))
                     } else {
-                        ApiClient.getWeapi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
+                        ApiClient.getLinuxApi("playlist/manipulate/tracks", JSONObject(d.toString())) { r3 ->
                             cb(r3.map { true })
                         }
                     }
@@ -719,12 +754,109 @@ object Api {
         }
     }
 
-    /** 收藏/取消收藏专辑（官方 album_sub / album_unsub） */
+    /** 收藏/取消收藏专辑（官方 album_sub 使用 weapi，参数 id 字符串） */
     fun albumSub(id: Long, sub: Boolean, cb: (Result<Boolean>) -> Unit) {
+        val d = JSONObject().put("id", id.toString())
+        val path = if (sub) "album/sub" else "album/unsub"
+        ApiClient.getWeapi(path, JSONObject(d.toString())) { r1 ->
+            if (r1.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get(path, JSONObject(d.toString())) { r2 ->
+                    if (r2.isSuccess) {
+                        cb(Result.success(true))
+                    } else {
+                        ApiClient.getLinuxApi(path, JSONObject(d.toString())) { r3 ->
+                            cb(r3.map { true })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 发送手机验证码（官方 captcha_sent：ctcode / cellphone / secrete）。
+     * 官方模块走 weapi；失败再回退 eapi。
+     */
+    fun sendSmsCode(phone: String, countryCode: String, cb: (Result<Boolean>) -> Unit) {
         val d = JSONObject()
-        d.put("id", id)
-        ApiClient.getPreferLinux(if (sub) "album/sub" else "album/unsub", d) { r ->
-            cb(r.map { true })
+            .put("cellphone", phone)
+            .put("cell", phone)
+            .put("ctcode", countryCode)
+            .put("countrycode", countryCode)
+            .put("secrete", "music_middleuser_pclogin")
+        ApiClient.getWeapi("sms/captcha/sent", JSONObject(d.toString())) { r1 ->
+            if (r1.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get("sms/captcha/sent", JSONObject(d.toString())) { r2 ->
+                    cb(r2.map { true })
+                }
+            }
+        }
+    }
+
+    /**
+     * 匿名注册：官方登录前会先拿到合法的游客 MUSIC_A / NMTID。
+     * username = base64("deviceId " + base64(md5(xor(deviceId, key))))；
+     * 官方模块用 xeapi，这里先尝试 eapi，再回退 weapi。
+     */
+    fun registerAnonymous(cb: (Result<Boolean>) -> Unit) {
+        val d = JSONObject().put("username", anonymousUsername())
+        // 官方模块走 xeapi；实测 weapi 裸请求（不带任何 Cookie）能下发服务端 NMTID / MUSIC_A，
+        // 而 eapi 匿名注册不含 NMTID，后续登录会被判 -462，故 weapi 优先、eapi 兜底。
+        ApiClient.getWeapi("register/anonimous", JSONObject(d.toString()), anonymous = true) { r1 ->
+            if (r1.isSuccess) {
+                cb(Result.success(true))
+            } else {
+                ApiClient.get("register/anonimous", JSONObject(d.toString())) { r2 ->
+                    cb(r2.map { true })
+                }
+            }
+        }
+    }
+
+    private fun anonymousUsername(): String {
+        val id = Prefs.deviceId
+        val key = "3go8&$8*3*3h0k(2)2"
+        val sb = StringBuilder(id.length)
+        for (i in id.indices) {
+            sb.append((id[i].code xor key[i % key.length].code).toChar())
+        }
+        val digest = java.security.MessageDigest.getInstance("MD5")
+            .digest(sb.toString().toByteArray(Charsets.UTF_8))
+        val hash = android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP)
+        return android.util.Base64.encodeToString(
+            "$id $hash".toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP,
+        )
+    }
+
+    /**
+     * 手机号 + 验证码登录（官方 login_cellphone：weapi w/login/cellphone）。
+     * 官方 App 的 eapi 登录需要网易易盾 checkToken，纯协议无法生成，这里只走 weapi；
+     * 登录前先匿名注册，确保 Cookie 里有合法的 MUSIC_A / NMTID。
+     */
+    fun loginCellphone(
+        phone: String,
+        code: String,
+        countryCode: String,
+        cb: (Result<JSONObject>) -> Unit,
+    ) {
+        registerAnonymous {
+            val d = JSONObject()
+                .put("type", "1")
+                .put("https", "true")
+                .put("phone", phone)
+                .put("countrycode", countryCode)
+                .put("captcha", code)
+                .put("remember", "true")
+                .put("secureCaptcha", "")
+            ApiClient.getWeapi("w/login/cellphone", JSONObject(d.toString())) { r ->
+                r.getOrNull()?.let { saveAccount(it) }
+                cb(r)
+            }
         }
     }
 
