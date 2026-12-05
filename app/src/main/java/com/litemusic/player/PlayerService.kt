@@ -618,18 +618,32 @@ class PlayerService : Service() {
                 failCurrent(song, token, msg)
                 return@songUrl
             }
-            // 先下载入磁盘缓存再播放：同一首歌此后永久零流量，
-            // 也避免失败循环时对同一 URL 反复流式下载
-            AudioCache.fetch(song, url, { token != loadToken }) { file ->
-                handler.post {
-                    if (token != loadToken) return@post
-                    if (file == null) {
-                        failCurrent(song, token, null)
-                    } else {
-                        beginPlayback(file.absolutePath, song, token)
+            // 先下载约 20 秒入磁盘，随后通过本地回环代理起播，剩余部分后台继续下载：
+            // 既避免整首等待，又不会像直接流式播放那样在失败/循环时反复消耗流量。
+            var readyDelivered = false
+            AudioCache.stream(
+                song,
+                url,
+                { token != loadToken },
+                onReady = { source ->
+                    readyDelivered = true
+                    handler.post {
+                        if (token != loadToken) return@post
+                        beginPlayback(source, song, token)
                     }
-                }
-            }
+                },
+                onComplete = { file ->
+                    if (file == null && !readyDelivered) {
+                        // 起播前失败：走统一失败/跳歌处理；已起播则由 MediaPlayer 的
+                        // onCompletion/onError 接管，避免重复切歌
+                        handler.post {
+                            if (token == loadToken && mp == null) {
+                                failCurrent(song, token, null)
+                            }
+                        }
+                    }
+                },
+            )
         }
     }
 
@@ -673,6 +687,7 @@ class PlayerService : Service() {
         mp = p
         try {
             p.setAudioStreamType(AudioManager.STREAM_MUSIC)
+            // path 可以是本地缓存文件，也可以是 AudioStreamProxy 的本机 HTTP 地址
             p.setOnPreparedListener {
                 if (token != loadToken) return@setOnPreparedListener
                 if (!requestAudioFocus()) {

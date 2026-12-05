@@ -1,0 +1,7 @@
+<resources>
+    <!-- 全局主题注入：视图是否已挂接、最近一次应用的主题色 -->
+    <item name="tag_theme_hooked" type="id" />
+    <item name="tag_theme_accent" type="id" />
+    <!-- 歌词行动画：同一行连续触发时取消上一次动画 -->
+    <item name="tag_lyric_anim" type="id" />
+</resources>

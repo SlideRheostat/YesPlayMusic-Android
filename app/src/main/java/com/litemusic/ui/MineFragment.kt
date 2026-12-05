@@ -1240,8 +1240,6 @@ class MineFragment : Fragment() {
         h.settingsButton.setOnClickListener { startActivity(Intent(requireContext(), SettingsActivity::class.java)) }
         h.sectionButton.text = sectionLabel(portraitSection)
         h.sectionButton.setOnClickListener { showSectionDialog() }
-        // 头部由列表绑定后才创建，需在此补应用主题色，否则冷启动时分类按钮保持默认色
-        ThemeAccent.apply(h.itemView, requireContext())
     }
 
     /** 竖屏音乐库分类名称，与横屏分类条保持一致 */
@@ -1462,13 +1460,10 @@ class MineFragment : Fragment() {
 
     private fun bindNewPlaylist(h: NewPlaylistVH) {
         h.button.setOnClickListener { showCreatePlaylist() }
-        ThemeAccent.apply(h.itemView, requireContext())
     }
 
     private fun bindRankFilter(h: RankFilterVH) {
         h.group.check(if (rankMode == RANK_WEEK) R.id.btn_week else R.id.btn_all)
-        // 该行在主题着色之后才创建，补一次着色，让选中态跟随自定义主题色
-        ThemeAccent.apply(h.itemView, requireContext())
         h.week.setOnClickListener {
             if (rankMode != RANK_WEEK) {
                 rankMode = RANK_WEEK

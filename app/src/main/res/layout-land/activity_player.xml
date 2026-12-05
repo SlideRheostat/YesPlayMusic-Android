@@ -10,6 +10,7 @@
 
     <!-- 左列 -->
     <LinearLayout
+        android:id="@+id/player_bottom"
         android:layout_width="0dp"
         android:layout_height="match_parent"
         android:layout_weight="1"
@@ -61,21 +62,41 @@
             android:layout_height="0dp"
             android:layout_marginStart="16dp"
             android:layout_marginEnd="16dp"
-            android:layout_weight="1">
+            android:layout_weight="1"
+            android:clipChildren="false"
+            android:clipToPadding="false">
 
-            <com.google.android.material.imageview.ShapeableImageView
-                android:id="@+id/cover"
+            <!-- 封面容器：横屏切歌时新旧封面绕右侧圆心旋转，控制区在其后绘制保持顶层 -->
+            <FrameLayout
+                android:id="@+id/cover_container"
                 android:layout_width="0dp"
                 android:layout_height="0dp"
-                android:contentDescription="@null"
-                android:scaleType="fitCenter"
-                app:srcCompat="@drawable/ic_music_note"
+                android:clipChildren="false"
+                android:clipToPadding="false"
                 app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintDimensionRatio="1:1"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toTopOf="parent"
-                app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded12" />
+                app:layout_constraintTop_toTopOf="parent">
+
+                <com.google.android.material.imageview.ShapeableImageView
+                    android:id="@+id/cover"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="fitCenter"
+                    app:srcCompat="@drawable/ic_music_note"
+                    app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded12" />
+
+                <com.google.android.material.imageview.ShapeableImageView
+                    android:id="@+id/cover_incoming"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="fitCenter"
+                    android:visibility="gone"
+                    app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded12" />
+            </FrameLayout>
         </androidx.constraintlayout.widget.ConstraintLayout>
 
         <!-- 歌名/歌手左置，加号在最右侧用于添加到自建歌单 -->
@@ -87,8 +108,10 @@
             android:orientation="horizontal">
 
             <LinearLayout
+                android:id="@+id/song_info"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_gravity="center_vertical"
                 android:layout_weight="1"
                 android:orientation="vertical">
 

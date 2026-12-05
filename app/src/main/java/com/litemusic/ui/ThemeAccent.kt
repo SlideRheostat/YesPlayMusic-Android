@@ -21,6 +21,7 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.textfield.TextInputLayout
 import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.view.ViewCompat
 import androidx.core.widget.CompoundButtonCompat
@@ -80,8 +81,25 @@ object ThemeAccent {
     /** 底栏选中图标色：使用主色容器的前景色 */
     fun navActive(context: Context): Int = onContainer(context)
 
+    /** 整树着色（初始页面、对话框等无法逐项注入的场景使用） */
     fun apply(root: View, context: Context) {
-        walk(root, context)
+        val accent = primary(context)
+        val container = container(context)
+        walk(root, context, accent, container, onAccent(accent), onAccent(container))
+    }
+
+    /**
+     * 仅着色当前控件。全局注入器会对每个新建/挂接的 View 调用本方法，
+     * 子控件各自处理，避免 attach 时重复遍历整棵子树。
+     */
+    fun applyView(v: View, context: Context) {
+        applyView(v, context, primary(context))
+    }
+
+    /** 已持有主题色时避免重复解析 Prefs/十六进制色值 */
+    fun applyView(v: View, context: Context, accent: Int) {
+        val container = container(context)
+        applyView(v, context, accent, container, onAccent(accent), onAccent(container))
     }
 
     /**
@@ -107,9 +125,9 @@ object ThemeAccent {
      */
     fun applyDialog(dialog: Dialog, context: Context) {
         val root = dialog.window?.decorView ?: return
-        walk(root, context)
+        apply(root, context)
         // 单选列表的行由 ListView 在首次布局时才创建，布局结束后再补一次
-        root.post { walk(root, context) }
+        root.post { apply(root, context) }
     }
 
     /**
@@ -224,9 +242,30 @@ object ThemeAccent {
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
-    private fun walk(v: View, ctx: Context) {
-        val accent = primary(ctx)
-        val container = container(ctx)
+    private fun walk(
+        v: View,
+        ctx: Context,
+        accent: Int,
+        container: Int,
+        onAccentColor: Int,
+        onContainerColor: Int,
+    ) {
+        applyView(v, ctx, accent, container, onAccentColor, onContainerColor)
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                walk(v.getChildAt(i), ctx, accent, container, onAccentColor, onContainerColor)
+            }
+        }
+    }
+
+    private fun applyView(
+        v: View,
+        ctx: Context,
+        accent: Int,
+        container: Int,
+        onAccentColor: Int,
+        onContainerColor: Int,
+    ) {
         when (v) {
             is MaterialSwitch -> {
                 v.thumbTintList = ColorStateList.valueOf(accent)
@@ -243,7 +282,7 @@ object ThemeAccent {
                 v.setTextColor(
                     ColorStateList(
                         bgStates,
-                        intArrayOf(onContainer(ctx), themeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant)),
+                        intArrayOf(onContainerColor, themeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant)),
                     )
                 )
                 v.chipStrokeColor = ColorStateList.valueOf(withAlpha(accent, 0x99))
@@ -267,29 +306,36 @@ object ThemeAccent {
             // 开关、单选框等可勾选控件
             is CompoundButton -> CompoundButtonCompat.setButtonTintList(v, ColorStateList.valueOf(accent))
             is MaterialButton -> {
-                if (v.text.isNotEmpty()) {
-                    val bgTint = ViewCompat.getBackgroundTintList(v)
-                    if (v.strokeWidth > 0) {
-                        // 描边按钮：外框保持系统默认；文字与“选中”底色使用主题色
-                        // （歌词字号快捷键不可选中，仅文字变色；排行筛选选中时填充容器色）
-                        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
-                        ViewCompat.setBackgroundTintList(
-                            v, ColorStateList(states, intArrayOf(container, Color.TRANSPARENT))
-                        )
-                        v.setTextColor(
-                            ColorStateList(states, intArrayOf(onContainer(ctx), accent))
-                        )
-                    } else if (bgTint != null && Color.alpha(bgTint.defaultColor) != 0) {
-                        // 填充按钮（Tonal/Filled）
-                        ViewCompat.setBackgroundTintList(v, ColorStateList.valueOf(accent))
-                        v.setTextColor(onAccent(accent))
-                        v.iconTint = ColorStateList.valueOf(onAccent(accent))
-                    } else {
-                        // 文本按钮（对话框的“取消/确定”）：只改文字色，保持透明底
-                        v.setTextColor(ColorStateList.valueOf(accent))
-                        v.iconTint = ColorStateList.valueOf(accent)
-                    }
+                val bgTint = ViewCompat.getBackgroundTintList(v)
+                if (v.strokeWidth > 0) {
+                    // 描边按钮：文字与“选中”底色使用主题色
+                    // （歌词字号快捷键不可选中，仅文字变色；排行筛选选中时填充容器色）
+                    val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+                    ViewCompat.setBackgroundTintList(
+                        v, ColorStateList(states, intArrayOf(container, Color.TRANSPARENT))
+                    )
+                    v.setTextColor(
+                        ColorStateList(states, intArrayOf(onContainerColor, accent))
+                    )
+                    v.iconTint = ColorStateList(states, intArrayOf(onContainerColor, accent))
+                } else if (bgTint != null && Color.alpha(bgTint.defaultColor) != 0) {
+                    // 填充 / Tonal 按钮：文字可能是绑定后才设置（如“我的”页登录按钮），
+                    // 因此不再以 text 是否为空作为着色条件
+                    ViewCompat.setBackgroundTintList(v, ColorStateList.valueOf(accent))
+                    v.setTextColor(onAccentColor)
+                    v.iconTint = ColorStateList.valueOf(onAccentColor)
+                } else if (v.text.isNotEmpty()) {
+                    // 文本按钮（对话框的“取消/确定”）：只改文字色，保持透明底
+                    v.setTextColor(ColorStateList.valueOf(accent))
+                    v.iconTint = ColorStateList.valueOf(accent)
                 }
+            }
+            // 手机号/验证码等输入框：聚焦描边与浮动标签跟随自定义主题色
+            is TextInputLayout -> {
+                val outline = themeColor(ctx, com.google.android.material.R.attr.colorOutlineVariant)
+                val states = arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf())
+                v.setBoxStrokeColorStateList(ColorStateList(states, intArrayOf(accent, outline)))
+                v.setHintTextColor(ColorStateList(states, intArrayOf(accent, outline)))
             }
             // 对话框输入框：下划线、光标、选区与拖拽手柄跟随主题色
             is EditText -> {
@@ -305,7 +351,7 @@ object ThemeAccent {
                 if (v.currentTextColor == themePrimary) {
                     v.setTextColor(accent)
                 } else if (v.currentTextColor == themeOnContainer) {
-                    v.setTextColor(onContainer(ctx))
+                    v.setTextColor(onContainerColor)
                 }
             }
             // 以主色容器为底色的卡片（如私人FM）跟随自定义色，避免残留默认色
@@ -323,7 +369,7 @@ object ThemeAccent {
                 )
                 val tint = ImageViewCompat.getImageTintList(v)
                 if (tint != null && tint.defaultColor == themeOnContainer) {
-                    ImageViewCompat.setImageTintList(v, ColorStateList.valueOf(onContainer(ctx)))
+                    ImageViewCompat.setImageTintList(v, ColorStateList.valueOf(onContainerColor))
                 }
             }
         }
@@ -333,9 +379,6 @@ object ThemeAccent {
         // 横屏分类条的下划线指示条
         if (v.id == R.id.home_tab_indicator || v.id == R.id.library_tab_indicator) {
             tintBackground(v, accent)
-        }
-        if (v is ViewGroup) {
-            for (i in 0 until v.childCount) walk(v.getChildAt(i), ctx)
         }
     }
 

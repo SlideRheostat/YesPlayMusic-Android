@@ -132,8 +132,6 @@ class SearchFragment : Fragment() {
         }
 
         showHome()
-        // 自定义主题色：搜索对象/筛选/历史等 Chip 与页面内强调色
-        ThemeAccent.apply(view, requireContext())
     }
 
     private fun keyword(): String = input.text?.toString()?.trim() ?: ""
@@ -238,8 +236,6 @@ class SearchFragment : Fragment() {
             }
             historyGroup.addView(chip)
         }
-        // 自定义主题色：应用到搜索历史 Chip
-        ThemeAccent.apply(historyGroup, requireContext())
     }
 
     private fun dismissSearchFocus() {

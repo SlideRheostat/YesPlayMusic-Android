@@ -33,6 +33,19 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    /** 拉伸/缩小后按新尺寸重新生成取色渐变，避免圆角与像素比例失真 */
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: android.os.Bundle,
+    ) {
+        try {
+            PlayerWidget.update(context)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             PlayerService.ACTION_PREV,

@@ -34,6 +34,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.litemusic.Api
+import com.litemusic.CoverPalette
 import com.litemusic.ImageLoader
 import com.litemusic.Playlist
 import com.litemusic.Prefs
@@ -41,7 +42,6 @@ import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
 import kotlin.math.abs
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -794,8 +794,6 @@ class HomeFragment : Fragment() {
                     else -> { b.text = getString(R.string.load_more); b.isEnabled = true }
                 }
                 b.setOnClickListener { loadMore() }
-                // 列表项在主题着色之后才创建，这里补一次，避免“加载更多”保持默认色
-                ThemeAccent.apply(h.itemView, requireContext())
             } else if (h is PlaylistVH) {
                 val p = items[pos]
                 h.name.text = p.name
@@ -845,8 +843,6 @@ class HomeFragment : Fragment() {
                     else -> { b.text = getString(R.string.load_more); b.isEnabled = true }
                 }
                 b.setOnClickListener { loadMorePortrait() }
-                // 列表项在主题着色之后才创建，这里补一次，避免“加载更多”保持默认色
-                ThemeAccent.apply(h.itemView, requireContext())
             } else if (h is PlaylistVH) {
                 val p = playlists[pos - 1]
                 h.name.text = p.name
@@ -915,8 +911,6 @@ class HomeFragment : Fragment() {
         h.categoryButton.setOnClickListener { showCategoryDialog() }
         updateCategoryButton()
         refreshFm()
-        // 头部在数据返回后才创建，需在此补应用主题色，否则冷启动时分类按钮保持默认色
-        ThemeAccent.apply(h.itemView, requireContext())
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -1159,95 +1153,18 @@ class HomeFragment : Fragment() {
         val gd = h.fmGradient.background as? GradientDrawable ?: GradientDrawable()
         gd.orientation = GradientDrawable.Orientation.TL_BR
         gd.cornerRadius = dp(16).toFloat()
-        gd.colors = intArrayOf(
-            TabStrip.blend(base, Color.WHITE, 0.18f),
-            TabStrip.blend(base, Color.BLACK, 0.16f),
-        )
+        gd.colors = CoverPalette.gradientColors(base)
         h.fmGradient.background = gd
     }
 
-    /** 从封面提取主色：按色相分桶，综合面积与饱和度；再调整明度保证白字可读 */
+    /** 从封面提取主色：与桌面小组件共用 CoverPalette，保证两端取色完全一致 */
     private fun extractFmColor(src: Bitmap): Int? {
         if (src.width <= 0 || src.height <= 0) return null
         val scaled = Bitmap.createScaledBitmap(src, 32, 32, false)
         val pixels = IntArray(32 * 32)
         scaled.getPixels(pixels, 0, 32, 0, 0, 32, 32)
         if (scaled !== src) scaled.recycle()
-
-        val counts = HashMap<Int, Int>()
-        val satSum = HashMap<Int, Float>()
-        for (p in pixels) {
-            if (Color.alpha(p) < 200) continue
-            val r = Color.red(p)
-            val g = Color.green(p)
-            val b = Color.blue(p)
-            val max = maxOf(r, g, b)
-            val min = minOf(r, g, b)
-            val lum = 0.299f * r + 0.587f * g + 0.114f * b
-            if (lum > 235f || lum < 15f) continue
-            val sat = if (max == 0) 0f else (max - min) / max.toFloat()
-            val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
-            counts[key] = (counts[key] ?: 0) + 1
-            satSum[key] = (satSum[key] ?: 0f) + sat
-        }
-        if (counts.isEmpty()) return null
-
-        // 优先选择“面积足够 + 饱和度较高”的色块；避免大面积灰白背景压过少量鲜明主色
-        var maxCount = 0
-        for (c in counts.values) if (c > maxCount) maxCount = c
-        val minCount = (maxCount * 0.18f).toInt().coerceAtLeast(1)
-        var best = -1
-        var bestScore = -1f
-        for ((key, count) in counts) {
-            if (count < minCount) continue
-            val sat = (satSum[key] ?: 0f) / count
-            val score = count * (0.15f + sat * 2.2f)
-            if (score > bestScore) {
-                bestScore = score
-                best = key
-            }
-        }
-        if (best < 0) return null
-
-        val r = (((best shr 8) and 0xF) shl 4) + 8
-        val g = (((best shr 4) and 0xF) shl 4) + 8
-        val b = ((best and 0xF) shl 4) + 8
-        val hsv = FloatArray(3)
-        Color.colorToHSV(Color.rgb(r.coerceAtMost(255), g.coerceAtMost(255), b.coerceAtMost(255)), hsv)
-        if (hsv[1] < 0.10f) {
-            // 近灰封面：用中性深灰，避免强行染色产生怪异色相
-            hsv[1] = 0f
-            hsv[2] = 0.34f
-        } else {
-            hsv[1] = hsv[1].coerceIn(0.34f, 0.78f)
-            hsv[2] = (hsv[2] * 0.75f + 0.25f).coerceIn(0.46f, 0.68f)
-        }
-        return ensureWhiteTextContrast(Color.HSVToColor(hsv))
-    }
-
-    /** 白字在背景上的对比度不足时，逐步降低明度（最多降到 0.30） */
-    private fun ensureWhiteTextContrast(color: Int): Int {
-        val hsv = FloatArray(3)
-        Color.colorToHSV(color, hsv)
-        var v = hsv[2]
-        var c = color
-        while (whiteContrast(c) < 3.0f && v > 0.30f) {
-            v -= 0.02f
-            hsv[2] = v
-            c = Color.HSVToColor(hsv)
-        }
-        return c
-    }
-
-    private fun whiteContrast(color: Int): Float {
-        fun linear(channel: Int): Float {
-            val s = channel / 255f
-            return if (s <= 0.03928f) s / 12.92f else ((s + 0.055f) / 1.055f).pow(2.4f)
-        }
-        val lum = 0.2126f * linear(Color.red(color)) +
-            0.7152f * linear(Color.green(color)) +
-            0.0722f * linear(Color.blue(color))
-        return 1.05f / (lum + 0.05f)
+        return CoverPalette.extract(pixels, 32, 32)
     }
 
     private fun fallbackFmBg(h: HeaderVH): Int = MaterialColors.getColor(

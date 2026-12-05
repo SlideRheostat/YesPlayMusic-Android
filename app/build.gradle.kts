@@ -11,8 +11,8 @@ android {
         applicationId = "com.yesplaymusic.mobile"
         minSdk = 19
         targetSdk = 34
-        versionCode = 132
-        versionName = "3.7.0"
+        versionCode = 141
+        versionName = "3.7.9"
 
         // API 19/20 无原生 VectorDrawable：由 AppCompat 在运行时解析矢量图，
         // 布局图标与代码 setImageResource 均走兼容路径，视觉与 21+ 一致。
@@ -48,4 +48,6 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.viewpager2:viewpager2:1.0.0")
     implementation("com.google.zxing:core:3.5.3")
+
+    testImplementation("junit:junit:4.13.2")
 }

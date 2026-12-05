@@ -269,8 +269,6 @@ class ArtistActivity : AppCompatActivity() {
         val canPlay = songs.isNotEmpty()
         btnPlayBig?.isEnabled = canPlay
         btnPlayBig?.alpha = if (canPlay) 1f else 0.45f
-        findViewById<View>(R.id.artist_header)?.let { ThemeAccent.apply(it, this) }
-        findViewById<View>(R.id.artist_toolbar)?.let { ThemeAccent.apply(it, this) }
         updateFollowBtn()
     }
 
@@ -567,7 +565,6 @@ class ArtistActivity : AppCompatActivity() {
 
         fun bind(row: ArtistRow.Section) {
             title.text = row.title
-            ThemeAccent.apply(itemView, this@ArtistActivity)
         }
     }
 

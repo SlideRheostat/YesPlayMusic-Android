@@ -1,5 +1,7 @@
 package com.litemusic.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.ContentValues
@@ -8,6 +10,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.InputType
 import android.util.LruCache
@@ -15,6 +18,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.Interpolator
 import androidx.core.app.ActivityCompat
@@ -49,6 +54,22 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         private val lyricCache = object : LruCache<Long, List<LyricLine>>(50) {}
 
         private const val REQ_WRITE_STORAGE = 21
+
+        // ---- 歌词行动画（逐行对照 YesPlayMusic 官方 src/views/lyrics.vue） ----
+        /** 官方 .content / span 的 transition: all 0.35s cubic-bezier(0.25,0.46,0.45,0.94) */
+        private const val LYRIC_ANIM_MS = 350L
+        /** 官方 .line .content 默认 scale(0.95)，高亮时放大到 1.05 */
+        private const val LYRIC_SCALE_INACTIVE = 0.95f
+        private const val LYRIC_SCALE_ACTIVE = 1.05f
+        /** 原文与译文使用同一亮度档位，二者之间不再有透明度差 */
+        private const val LYRIC_MAIN_INACTIVE = 0.28f
+        private const val LYRIC_MAIN_ACTIVE = 0.98f
+        private const val LYRIC_TRANS_INACTIVE = LYRIC_MAIN_INACTIVE
+        private const val LYRIC_TRANS_ACTIVE = LYRIC_MAIN_ACTIVE
+
+        /** 横屏切歌：新封面起始旋转角度与缩放（缩放配合角度，保证旋转全程不越出可视范围） */
+        private const val LAND_ROTATE_START = 12f
+        private const val LAND_SCALE_START = 0.71f
     }
 
     private lateinit var cover: ImageView
@@ -66,12 +87,28 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private lateinit var btnAdd: ImageButton
     private lateinit var btnQueue: ImageButton
     private lateinit var btnTrans: TextView
+    private lateinit var playerBottom: View
+    private lateinit var songInfo: ViewGroup
+    private lateinit var artistScroll: ViewGroup
+    private lateinit var coverContainer: ViewGroup
+    private lateinit var coverIncoming: ImageView
+    private var controlTopSpace: View? = null
+    private var controlSpacerFull = 0
+    private var lastCoverSize = 0
+    private var coverSwapAnimator: ValueAnimator? = null
+    private var coverSwapToken = 0
+    private var pendingCoverDir = 0
 
     private var lyrics: List<LyricLine> = emptyList()
     private val lyricRows = ArrayList<LinearLayout>()
     private var lyricScrollAnim: ValueAnimator? = null
     private var seekAnim: ValueAnimator? = null
     private var lyricShown = false
+    private var lyricTransition: ValueAnimator? = null
+    private var artistFullViewHeight = 0
+    private var artistFullMarginTop = 0
+    private var artistFullMarginBottom = 0
+    private var artistAreaFull = 0
     private var currentLyricIndex = -1
     private var userSeeking = false
     private var songId: Long = -1
@@ -82,7 +119,6 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     /** 自定义主题色：当前歌词行强调色；其余歌词行使用 onSurface */
     private var accentColor = 0
     private var lyricMainColor = 0
-    private var lyricTransColor = 0
 
     /** 从小组件进入时服务可能已被回收：等待服务拉起的重试次数 */
     private var waitingRestore = 0
@@ -93,7 +129,6 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
 
         accentColor = ThemeAccent.primary(this)
         lyricMainColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
-        lyricTransColor = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
 
         cover = findViewById(R.id.cover)
         lyricScroll = findViewById(R.id.lyric_scroll)
@@ -111,13 +146,98 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         btnAdd = findViewById(R.id.btn_add_to_playlist)
         btnQueue = findViewById(R.id.btn_queue)
         btnTrans = findViewById(R.id.btn_trans_toggle)
+        playerBottom = findViewById(R.id.player_bottom)
+        songInfo = findViewById(R.id.song_info)
+        artistScroll = findViewById(R.id.song_artist_scroll)
+        coverContainer = findViewById(R.id.cover_container)
+        coverIncoming = findViewById(R.id.cover_incoming)
+        controlTopSpace = findViewById(R.id.control_top_space)
+        controlSpacerFull = if (controlTopSpace != null) dp(18) else 0
+        if (isLand) {
+            // 横屏封面旋转可能越出原封面区域，关闭整条父链裁剪，允许完整绘制
+            var p: android.view.ViewParent? = coverContainer.parent
+            while (p is ViewGroup) {
+                p.clipChildren = false
+                p.clipToPadding = false
+                p = p.parent
+            }
+            // 左列（含封面与控制区）置于歌词之上，封面越界时可完整显示
+            // 不能用 bringToFront：LinearLayout 会按子 View 顺序重新布局，左右两列会被对调
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                playerBottom.translationZ = 1f
+            }
+        }
+        // 作者行收起时按高度裁剪，避免文字溢出到进度条区域
+        artistScroll.clipChildren = true
+        (artistScroll.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            artistFullMarginTop = it.topMargin
+            artistFullMarginBottom = it.bottomMargin
+        }
 
         findViewById<ImageButton>(R.id.btn_back).setOnClickListener { finish() }
         btnPlay.setOnClickListener { PlayerService.instance?.togglePlay() }
-        findViewById<ImageButton>(R.id.btn_prev).setOnClickListener { PlayerService.instance?.prev() }
-        findViewById<ImageButton>(R.id.btn_next).setOnClickListener { PlayerService.instance?.next() }
+        findViewById<ImageButton>(R.id.btn_prev).setOnClickListener { requestSongStep(-1) }
+        findViewById<ImageButton>(R.id.btn_next).setOnClickListener { requestSongStep(1) }
+        // 竖屏：在封面上左滑下一首、右滑上一首；轻点切换歌词；长按下载封面
+        // 自行消费触摸事件，否则 View 自带的长按判定会与手势冲突（误弹下载封面）
+        val coverTouchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val coverLongPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        var downX = 0f
+        var downY = 0f
+        var downAt = 0L
+        var moved = false
+        var longFired = false
+        val longPressAction = Runnable {
+            longFired = true
+            promptDownloadCover()
+        }
+        cover.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x
+                    downY = e.y
+                    downAt = SystemClock.uptimeMillis()
+                    moved = false
+                    longFired = false
+                    v.removeCallbacks(longPressAction)
+                    v.postDelayed(longPressAction, coverLongPressTimeout)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!moved && (kotlin.math.abs(e.x - downX) > coverTouchSlop ||
+                            kotlin.math.abs(e.y - downY) > coverTouchSlop)
+                    ) {
+                        moved = true
+                        v.removeCallbacks(longPressAction)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.removeCallbacks(longPressAction)
+                    val dx = e.x - downX
+                    val dy = e.y - downY
+                    if (!longFired && !isLand && kotlin.math.abs(dx) > dp(48) &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
+                    ) {
+                        requestSongStep(if (dx < 0) 1 else -1)
+                    } else if (!longFired && !moved &&
+                        SystemClock.uptimeMillis() - downAt < coverLongPressTimeout
+                    ) {
+                        v.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(longPressAction)
+                    true
+                }
+                else -> true
+            }
+        }
         // 点击封面切换歌词界面（仅竖屏）；长按下载封面
         cover.setOnClickListener { if (!isLand) toggleLyric() }
+        // 歌词不足一屏时，上下空白区域也可点击返回封面
+        lyricScroll.setOnClickListener { if (!isLand) toggleLyric() }
         cover.setOnLongClickListener {
             promptDownloadCover()
             true
@@ -188,7 +308,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     }
 
     private fun bindFromService(s: PlayerService) {
-        bindSong(s.currentSong)
+        bindSong(s.currentSong, animateCover = false)
         syncPlaybackPosition(s)
         setPlayIcon(s.playing, animate = false)
         updateModeIcon(s.mode)
@@ -266,11 +386,17 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         }
     }
 
-    private fun bindSong(song: Song?) {
+    private fun bindSong(song: Song?, animateCover: Boolean = false, direction: Int = 1) {
         if (song == null) return
+        val oldId = songId
         songName.text = song.name
         songArtist.text = song.artists
-        ImageLoader.load(cover, song.cover, 600)
+        if (animateCover && song.id != oldId && coverContainer.visibility == View.VISIBLE) {
+            loadCoverAnimated(song, direction)
+        } else {
+            cancelCoverSwap()
+            ImageLoader.load(cover, song.cover, 600)
+        }
         seekAnim?.cancel()
         seek.setProgressCompat(0, false)
         timeTotal.text = formatTime(song.duration)
@@ -281,6 +407,133 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             songId = song.id
             loadLyric(song.id)
         }
+    }
+
+    /**
+     * 封面切换动画的图片加载入口：等新封面解码完成后再开始动画，
+     * 避免出现“空封面滑动”的观感。
+     */
+    private fun loadCoverAnimated(song: Song, direction: Int) {
+        if (lyricTransition?.isRunning == true) {
+            ImageLoader.load(cover, song.cover, 600)
+            return
+        }
+        cancelCoverSwap()
+        val token = ++coverSwapToken
+        ImageLoader.bitmap(song.cover, 600) { bmp ->
+            if (token != coverSwapToken) return@bitmap
+            if (PlayerService.instance?.currentSong?.id != song.id) return@bitmap
+            if (bmp == null || cover.width <= 0) {
+                ImageLoader.load(cover, song.cover, 600)
+                return@bitmap
+            }
+            startCoverSwap(bmp, direction, token)
+        }
+    }
+
+    private fun startCoverSwap(bmp: Bitmap, direction: Int, token: Int) {
+        val w = cover.width.toFloat()
+        val h = cover.height.toFloat()
+        if (w <= 0f || h <= 0f) {
+            cover.setImageBitmap(bmp)
+            return
+        }
+        coverContainer.visibility = View.VISIBLE
+        cover.visibility = View.VISIBLE
+        cover.alpha = 1f
+        cover.translationX = 0f
+        cover.translationY = 0f
+        cover.rotation = 0f
+        cover.scaleX = 1f
+        cover.scaleY = 1f
+        coverIncoming.setImageBitmap(bmp)
+        coverIncoming.visibility = View.VISIBLE
+        coverIncoming.alpha = 1f
+        coverIncoming.translationX = 0f
+        coverIncoming.translationY = 0f
+        coverIncoming.rotation = 0f
+        coverIncoming.scaleX = 1f
+        coverIncoming.scaleY = 1f
+
+        if (isLand) {
+            // 横屏：以原封面右侧一点为圆心，新封面从上方转入，旧封面小幅下转并淡出
+            // 起始角度配合略微缩小，保证旋转全程封面完整可见、不会被窗口或控制区裁掉
+            val pivotX = w + dp(6)
+            val pivotY = h / 2f
+            cover.pivotX = pivotX
+            cover.pivotY = pivotY
+            coverIncoming.pivotX = pivotX
+            coverIncoming.pivotY = pivotY
+            coverIncoming.rotation = direction * LAND_ROTATE_START
+            coverIncoming.scaleX = LAND_SCALE_START
+            coverIncoming.scaleY = LAND_SCALE_START
+            // 新封面盖在旧封面上方，旧封面在后方淡出
+            coverIncoming.bringToFront()
+        } else {
+            // 竖屏：新封面从屏幕右侧滑入，旧封面同向左滑直至完全移出屏幕；旧封面保持在上层
+            coverIncoming.translationX = direction * w
+            cover.bringToFront()
+        }
+
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 420
+            interpolator = emphasizedDecelerate()
+            addUpdateListener {
+                val p = it.animatedValue as Float
+                if (isLand) {
+                    coverIncoming.rotation = direction * LAND_ROTATE_START * (1f - p)
+                    val s = LAND_SCALE_START + (1f - LAND_SCALE_START) * p
+                    coverIncoming.scaleX = s
+                    coverIncoming.scaleY = s
+                    cover.rotation = -direction * 4f * p
+                    cover.alpha = (1f - p / 0.55f).coerceAtLeast(0f)
+                } else {
+                    // 旧封面多滑出一段（子视图左右留白），避免动画结束瞬间残留在屏幕边缘
+                    cover.translationX = -direction * (w + dp(20)) * p
+                    coverIncoming.translationX = direction * w * (1f - p)
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (token != coverSwapToken) return
+                    coverSwapAnimator = null
+                    cover.setImageBitmap(bmp)
+                    coverIncoming.visibility = View.GONE
+                    coverIncoming.setImageDrawable(null)
+                    resetCoverTransform()
+                }
+            })
+        }
+        coverSwapAnimator = anim
+        anim.start()
+    }
+
+    private fun cancelCoverSwap() {
+        coverSwapToken++
+        coverSwapAnimator?.cancel()
+        coverSwapAnimator = null
+        coverIncoming.visibility = View.GONE
+        coverIncoming.setImageDrawable(null)
+        resetCoverTransform()
+    }
+
+    private fun resetCoverTransform() {
+        cover.alpha = 1f
+        cover.translationX = 0f
+        cover.translationY = 0f
+        cover.rotation = 0f
+        cover.scaleX = 1f
+        cover.scaleY = 1f
+        cover.pivotX = cover.width / 2f
+        cover.pivotY = cover.height / 2f
+        coverIncoming.alpha = 1f
+        coverIncoming.translationX = 0f
+        coverIncoming.translationY = 0f
+        coverIncoming.rotation = 0f
+        coverIncoming.scaleX = 1f
+        coverIncoming.scaleY = 1f
+        coverIncoming.pivotX = coverIncoming.width / 2f
+        coverIncoming.pivotY = coverIncoming.height / 2f
     }
 
     private fun loadLyric(id: Long) {
@@ -326,27 +579,29 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         val padH = (18 * density).toInt()
         val padV = (12 * density).toInt()
         val mainColor = lyricMainColor
-        val transColor = lyricTransColor
+        // 译文与原文使用同一文字颜色，未选中时不再比原文暗
+        val transColor = mainColor
         for (line in lyrics) {
             val row = LinearLayout(this)
             row.orientation = LinearLayout.VERTICAL
             row.gravity = Gravity.CENTER_HORIZONTAL
             row.setPadding(padH, padV, padH, padV)
-            row.alpha = 0.45f
-            row.scaleX = 0.90f
-            row.scaleY = 0.90f
+            row.scaleX = LYRIC_SCALE_INACTIVE
+            row.scaleY = LYRIC_SCALE_INACTIVE
             val main = TextView(this)
             main.gravity = Gravity.CENTER
             main.maxLines = 2
             main.ellipsize = android.text.TextUtils.TruncateAt.END
             main.textSize = Prefs.lyricSize.toFloat()
             main.setTextColor(mainColor)
+            main.alpha = LYRIC_MAIN_INACTIVE
             main.text = line.text
             val trans = TextView(this)
             trans.gravity = Gravity.CENTER
             trans.maxLines = 2
             trans.textSize = Prefs.lyricSize * 0.925f
             trans.setTextColor(transColor)
+            trans.alpha = LYRIC_TRANS_INACTIVE
             row.addView(main, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             row.addView(trans, LinearLayout.LayoutParams(
@@ -376,28 +631,326 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
 
     private fun toggleLyric() {
         if (isLand) return
+        // 动画期间忽略重复点击，避免中途反转造成跳变
+        if (lyricTransition?.isRunning == true) return
         lyricShown = !lyricShown
-        syncLyricVisibility()
+        if (lyricShown) animateShowLyrics() else animateHideLyrics()
     }
+
+    private fun hasAuxLyric(): Boolean = lyrics.any { it.trans != null || it.roma != null }
 
     /** 竖屏：封面/歌词二选一；横屏：封面、歌词、进度同屏。无翻译/注音的歌曲隐藏"译" */
     private fun syncLyricVisibility() {
-        val hasAux = lyrics.any { it.trans != null || it.roma != null }
+        val hasAux = hasAuxLyric()
+        lyricTransition?.cancel()
+        lyricTransition = null
         if (isLand) {
+            coverContainer.visibility = View.VISIBLE
             cover.visibility = View.VISIBLE
+            cover.alpha = 1f
+            expandArtist()
             lyricScroll.visibility = if (lyrics.isNotEmpty()) View.VISIBLE else View.GONE
+            lyricScroll.alpha = 1f
+            lyricEmpty.alpha = 1f
             songName.visibility = View.VISIBLE
             songArtist.visibility = View.VISIBLE
+            songName.alpha = 1f
+            songArtist.alpha = 1f
             btnTrans.visibility = if (hasAux) View.VISIBLE else View.GONE
+            btnTrans.alpha = 1f
+            playerBottom.translationY = 0f
+            updateLyricEmpty()
+            applyLyricMargins()
+            return
+        }
+        playerBottom.translationY = 0f
+        cover.alpha = 1f
+        lyricScroll.alpha = 1f
+        lyricEmpty.alpha = 1f
+        songName.alpha = 1f
+        songArtist.alpha = 1f
+        if (lyricShown) {
+            cancelCoverSwap()
+            captureArtistMetrics()
+            coverContainer.visibility = View.GONE
+            collapseArtist()
+            setControlTopSpaceHeight(dp(6))
+            lyricScroll.visibility = if (lyrics.isNotEmpty()) View.VISIBLE else View.GONE
+            btnTrans.visibility = if (hasAux) View.VISIBLE else View.GONE
+            btnTrans.alpha = 1f
+            playerBottom.post { applyLyricMargins() }
         } else {
-            cover.visibility = if (lyricShown) View.GONE else View.VISIBLE
-            lyricScroll.visibility = if (lyricShown && lyrics.isNotEmpty()) View.VISIBLE else View.GONE
-            songName.visibility = if (lyricShown) View.GONE else View.VISIBLE
-            songArtist.visibility = if (lyricShown) View.GONE else View.VISIBLE
-            btnTrans.visibility = if (lyricShown && hasAux) View.VISIBLE else View.GONE
+            coverContainer.visibility = View.VISIBLE
+            expandArtist()
+            if (controlSpacerFull <= 0) {
+                controlSpacerFull = controlTopSpace?.height?.takeIf { it > 0 } ?: dp(18)
+            }
+            setControlTopSpaceHeight(controlSpacerFull)
+            if (cover.width > 0) lastCoverSize = cover.width
+            lyricScroll.visibility = View.GONE
+            btnTrans.visibility = View.GONE
+            btnTrans.alpha = 1f
+            applyLyricMargins()
+            playerBottom.post { captureArtistMetrics() }
         }
         updateLyricEmpty()
-        applyLyricMargins()
+    }
+
+    private fun captureArtistMetrics() {
+        // 反向动画过程中作者高度正在变化，此时捕获会把动画中间值当成完整高度
+        if (lyricTransition?.isRunning == true) return
+        if (artistScroll.height <= 0) return
+        val lp = artistScroll.layoutParams as? ViewGroup.MarginLayoutParams
+        artistFullViewHeight = artistScroll.height
+        if (lp != null) {
+            artistFullMarginTop = lp.topMargin
+            artistFullMarginBottom = lp.bottomMargin
+        }
+        artistAreaFull = artistFullViewHeight + artistFullMarginTop + artistFullMarginBottom
+    }
+
+    private fun setArtistArea(viewHeight: Int, topMargin: Int, bottomMargin: Int) {
+        val lp = artistScroll.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        val h = viewHeight.coerceAtLeast(0)
+        if (lp.height != h || lp.topMargin != topMargin || lp.bottomMargin != bottomMargin) {
+            lp.height = h
+            lp.topMargin = topMargin
+            lp.bottomMargin = bottomMargin
+            artistScroll.layoutParams = lp
+        }
+    }
+
+    private fun collapseArtist() {
+        setArtistArea(0, 0, 0)
+        artistScroll.visibility = View.GONE
+        artistScroll.alpha = 1f
+        songArtist.alpha = 1f
+    }
+
+    private fun expandArtist() {
+        val lp = artistScroll.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        lp.topMargin = artistFullMarginTop
+        lp.bottomMargin = artistFullMarginBottom
+        artistScroll.layoutParams = lp
+        artistScroll.visibility = View.VISIBLE
+        artistScroll.alpha = 1f
+        songArtist.alpha = 1f
+    }
+
+    /**
+     * 反向动画结束时不要切回 WRAP_CONTENT：直接沿用动画中已经预留好的精确高度，
+     * 避免最后一次重新测量造成控制区高度跳变。
+     */
+    private fun finishExpandArtist() {
+        setArtistArea(artistFullViewHeight, artistFullMarginTop, artistFullMarginBottom)
+        artistScroll.visibility = View.VISIBLE
+        artistScroll.alpha = 1f
+        songArtist.alpha = 1f
+    }
+
+    private fun topRowHeight(): Float = (songInfo.parent as? View)?.height?.toFloat() ?: 0f
+
+    private fun nameAreaHeight(): Float {
+        val v = songName.parent as? View ?: return 0f
+        val lp = v.layoutParams as? ViewGroup.MarginLayoutParams
+        return (v.height + (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)).toFloat()
+    }
+
+    private fun rightButtonsHeight(): Float {
+        val queue = findViewById<View>(R.id.btn_queue).height
+        val add = findViewById<View>(R.id.btn_add_to_playlist).height
+        return maxOf(queue, add, 0).toFloat()
+    }
+
+    /**
+     * 封面 → 歌词：封面淡出、歌词淡入，仅作者行收起（歌名保留），
+     * 控制区边下滑边缩短，最终贴到内容区底部；播放列表/添加歌单按钮仍在右侧。
+     */
+    private fun animateShowLyrics() {
+        val parent = playerBottom.parent as? View
+        if (parent == null || playerBottom.height <= 0 || topRowHeight() <= 0f) {
+            syncLyricVisibility()
+            return
+        }
+        cancelCoverSwap()
+        captureArtistMetrics()
+        if (artistAreaFull <= 0) {
+            syncLyricVisibility()
+            return
+        }
+        val artistViewFull = artistFullViewHeight.toFloat()
+        val artistTopFull = artistFullMarginTop.toFloat()
+        val artistBottomFull = artistFullMarginBottom.toFloat()
+        val artistArea = artistAreaFull.toFloat()
+        val nameArea = nameAreaHeight()
+        val rightButtons = rightButtonsHeight()
+        val spacerFull = (controlTopSpace?.height ?: 0).toFloat()
+        controlSpacerFull = spacerFull.toInt()
+        val spacerCompact = dp(6)
+        val otherRows = (playerBottom.height - spacerFull - topRowHeight()).coerceAtLeast(0f)
+
+        coverContainer.visibility = View.VISIBLE
+        cover.visibility = View.VISIBLE
+        cover.alpha = 1f
+        if (cover.width > 0) lastCoverSize = cover.width
+        artistScroll.visibility = View.VISIBLE
+        artistScroll.alpha = 1f
+        songName.alpha = 1f
+        songArtist.alpha = 1f
+        lyricScroll.visibility = if (lyrics.isNotEmpty()) View.VISIBLE else View.GONE
+        lyricScroll.alpha = 0f
+        lyricEmpty.visibility = if (lyrics.isEmpty() && !lyricLoading) View.VISIBLE else View.GONE
+        lyricEmpty.alpha = 0f
+        btnTrans.visibility = if (hasAuxLyric()) View.VISIBLE else View.GONE
+        btnTrans.alpha = 0f
+
+        val h1 = playerBottom.height.toFloat()
+        val h2 = spacerCompact + maxOf(nameArea, rightButtons) + otherRows
+        setLyricBottomMargin(h2.toInt())
+
+        val containerH = parent.height.toFloat()
+        val padTop = parent.paddingTop.toFloat()
+        val padBottom = parent.paddingBottom.toFloat()
+        val coverSize = cover.width.toFloat().coerceAtLeast(lastCoverSize.toFloat()).coerceAtLeast(0f)
+        val l0 = playerBottom.top.toFloat()
+        val e0 = l0 + h1
+        val bottomEdge = containerH - padBottom
+
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 380
+            interpolator = emphasizedDecelerate()
+            addUpdateListener {
+                val p = it.animatedValue as Float
+                val area = artistArea * (1f - p)
+                val spacerH = spacerFull + (spacerCompact - spacerFull) * p
+                setControlTopSpaceHeight(spacerH.toInt())
+                setArtistArea(
+                    (artistViewFull * (1f - p)).toInt(),
+                    (artistTopFull * (1f - p)).toInt(),
+                    (artistBottomFull * (1f - p)).toInt()
+                )
+                artistScroll.alpha = 1f - p
+                songArtist.alpha = 1f - p
+                val h = spacerH + maxOf(nameArea + area, rightButtons) + otherRows
+                val edge = e0 + (bottomEdge - e0) * p
+                val layoutTop = padTop +
+                    ((containerH - padTop - padBottom - h - coverSize) / 2f).coerceAtLeast(0f) +
+                    coverSize
+                playerBottom.translationY = (edge - h) - layoutTop
+                cover.alpha = 1f - p
+                lyricScroll.alpha = p
+                lyricEmpty.alpha = p
+                btnTrans.alpha = p
+                playerBottom.requestLayout()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    lyricTransition = null
+                    coverContainer.visibility = View.GONE
+                    cover.alpha = 1f
+                    collapseArtist()
+                    setControlTopSpaceHeight(spacerCompact)
+                    playerBottom.translationY = 0f
+                    lyricScroll.alpha = 1f
+                    lyricEmpty.alpha = 1f
+                    btnTrans.alpha = 1f
+                    updateLyricEmpty()
+                    playerBottom.post { applyLyricMargins() }
+                }
+            })
+        }
+        lyricTransition = anim
+        anim.start()
+    }
+
+    /** 歌词 → 封面：反向动画，作者行展开，控制区回到封面正下方 */
+    private fun animateHideLyrics() {
+        val parent = playerBottom.parent as? View
+        if (parent == null || artistAreaFull <= 0 || topRowHeight() <= 0f) {
+            syncLyricVisibility()
+            return
+        }
+        // 当前处于歌词终态：只收起了作者行
+        val h2 = playerBottom.height.toFloat()
+        val nameArea = nameAreaHeight()
+        val rightButtons = rightButtonsHeight()
+        val spacerCompact = (controlTopSpace?.height ?: 0).toFloat()
+        val spacerFull = (if (controlSpacerFull > 0) controlSpacerFull else dp(18)).toFloat()
+        controlSpacerFull = spacerFull.toInt()
+        val otherRows = (h2 - spacerCompact - topRowHeight()).coerceAtLeast(0f)
+        val h1 = spacerFull + maxOf(nameArea + artistAreaFull, rightButtons) + otherRows
+        val containerH = parent.height.toFloat()
+        val padTop = parent.paddingTop.toFloat()
+        val padBottom = parent.paddingBottom.toFloat()
+        val coverSize = (if (cover.width > 0) cover.width else lastCoverSize).toFloat().coerceAtLeast(0f)
+        val l0 = padTop +
+            ((containerH - padTop - padBottom - h1 - coverSize) / 2f).coerceAtLeast(0f) + coverSize
+        val e0 = l0 + h1
+        val bottomEdge = containerH - padBottom
+        val layoutTop2 = padTop +
+            ((containerH - padTop - padBottom - h2 - coverSize) / 2f).coerceAtLeast(0f) + coverSize
+
+        coverContainer.visibility = View.VISIBLE
+        cover.visibility = View.VISIBLE
+        cover.alpha = 0f
+        artistScroll.visibility = View.VISIBLE
+        setArtistArea(0, 0, 0)
+        artistScroll.alpha = 0f
+        songName.alpha = 1f
+        songArtist.alpha = 0f
+        lyricScroll.alpha = 1f
+        lyricEmpty.alpha = 1f
+        if (btnTrans.visibility == View.VISIBLE) btnTrans.alpha = 1f
+        playerBottom.translationY = (bottomEdge - h2) - layoutTop2
+
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 380
+            interpolator = emphasizedDecelerate()
+            addUpdateListener {
+                val p = it.animatedValue as Float
+                val area = artistAreaFull * p
+                val spacerH = spacerCompact + (spacerFull - spacerCompact) * p
+                setControlTopSpaceHeight(spacerH.toInt())
+                setArtistArea(
+                    (artistFullViewHeight * p).toInt(),
+                    (artistFullMarginTop * p).toInt(),
+                    (artistFullMarginBottom * p).toInt()
+                )
+                artistScroll.alpha = p
+                songArtist.alpha = p
+                val h = spacerH + maxOf(nameArea + area, rightButtons) + otherRows
+                val edge = bottomEdge + (e0 - bottomEdge) * p
+                val layoutTop = padTop +
+                    ((containerH - padTop - padBottom - h - coverSize) / 2f).coerceAtLeast(0f) +
+                    coverSize
+                playerBottom.translationY = (edge - h) - layoutTop
+                cover.alpha = p
+                lyricScroll.alpha = 1f - p
+                lyricEmpty.alpha = 1f - p
+                btnTrans.alpha = 1f - p
+                playerBottom.requestLayout()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    lyricTransition = null
+                    playerBottom.translationY = 0f
+                    cover.alpha = 1f
+                    finishExpandArtist()
+                    setControlTopSpaceHeight(spacerFull.toInt())
+                    lyricScroll.visibility = View.GONE
+                    lyricScroll.alpha = 1f
+                    lyricEmpty.visibility = View.GONE
+                    lyricEmpty.alpha = 1f
+                    btnTrans.visibility = View.GONE
+                    btnTrans.alpha = 1f
+                    setLyricBottomMargin(0)
+                    playerBottom.post { applyLyricMargins() }
+                }
+            })
+        }
+        lyricTransition = anim
+        anim.start()
     }
 
     /**
@@ -405,18 +958,40 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
      * 否则最后几行会滚到按钮下面。
      */
     private fun setupLyricArea() {
-        val bottom = findViewById<View>(R.id.player_bottom) ?: return
-        bottom.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        playerBottom.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (!isLand && !lyricShown && lyricTransition?.isRunning != true) {
+                captureArtistMetrics()
+                controlTopSpace?.height?.takeIf { it > 0 }?.let { controlSpacerFull = it }
+                if (cover.width > 0) lastCoverSize = cover.width
+            }
             applyLyricMargins()
         }
     }
 
     private fun applyLyricMargins() {
         if (isLand) return
-        val bottom = findViewById<View>(R.id.player_bottom) ?: return
-        val margin = if (lyricShown) bottom.height else 0
+        // 动画期间由动画自行控制；结束/直接切态时再落到最终值
+        if (lyricTransition?.isRunning == true) return
+        val margin = if (lyricShown) playerBottom.height else 0
         bindBottomMargin(lyricScroll, margin)
         bindBottomMargin(lyricEmpty, margin)
+    }
+
+    private fun setLyricBottomMargin(margin: Int) {
+        bindBottomMargin(lyricScroll, margin)
+        bindBottomMargin(lyricEmpty, margin)
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun setControlTopSpaceHeight(height: Int) {
+        val v = controlTopSpace ?: return
+        val lp = v.layoutParams
+        val h = height.coerceAtLeast(0)
+        if (lp.height != h) {
+            lp.height = h
+            v.layoutParams = lp
+        }
     }
 
     private fun bindBottomMargin(v: View, margin: Int) {
@@ -750,7 +1325,19 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     // ---------- Listener ----------
 
     override fun onSongChanged(song: Song?) {
-        runOnUiThread { bindSong(song) }
+        val dir = if (pendingCoverDir != 0) pendingCoverDir else 1
+        pendingCoverDir = 0
+        runOnUiThread { bindSong(song, animateCover = true, direction = dir) }
+    }
+
+    private fun requestSongStep(direction: Int) {
+        pendingCoverDir = direction
+        cover.postDelayed({ pendingCoverDir = 0 }, 1500)
+        if (direction > 0) {
+            PlayerService.instance?.next()
+        } else {
+            PlayerService.instance?.prev()
+        }
     }
 
     override fun onPlayStateChanged(playing: Boolean) {
@@ -840,51 +1427,50 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     }
 
     /**
-     * 高亮：当前行放大到 1.06、完全不透明并使用自定义主题色；
-     * 其余行缩到 0.90、透明度 0.45，形成明显的亮度层次。
-     * 当前行的翻译/注音与主歌词一起使用主题色强调。
+     * 高亮：内容缩放 0.95→1.05，原文与译文使用同一亮度（0.28→0.98），
+     * 时长 350ms、cubic-bezier(0.25,0.46,0.45,0.94)，保证缩放过渡连贯。
+     * 颜色渐变沿用自定义主题色强调，与缩放/透明度同一动画同步。
      */
     private fun setLineActive(idx: Int, active: Boolean) {
         val row = lyricRows.getOrNull(idx) ?: return
-        animateLyricColors(row, active)
-        val s = if (active) 1.06f else 0.90f
-        row.animate()
-            .scaleX(s).scaleY(s)
-            .alpha(if (active) 1f else 0.45f)
-            .setDuration(300)
-            .setInterpolator(emphasizedDecelerate())
-            .start()
+        animateLyricRow(row, active)
     }
 
-    /**
-     * 歌词颜色渐变：主题色与常规文字色之间的切换与缩放同步（300ms）。
-     * 上一行退场与下一行入场同时进行，避免颜色瞬间跳变。
-     */
-    private fun animateLyricColors(row: LinearLayout, active: Boolean) {
+    private fun animateLyricRow(row: LinearLayout, active: Boolean) {
         val main = row.getChildAt(0) as? TextView ?: return
         val trans = row.getChildAt(1) as? TextView
-        // 同一行被连续触发时（快速切歌/拖动进度）先取消上一次颜色动画
-        (main.tag as? ValueAnimator)?.cancel()
+        // 同一行被连续触发时（快速切歌/拖动进度）先取消上一次动画
+        (row.getTag(R.id.tag_lyric_anim) as? ValueAnimator)?.cancel()
 
+        val scaleFrom = row.scaleX
+        val scaleTo = if (active) LYRIC_SCALE_ACTIVE else LYRIC_SCALE_INACTIVE
+        val mainAlphaFrom = main.alpha
+        val mainAlphaTo = if (active) LYRIC_MAIN_ACTIVE else LYRIC_MAIN_INACTIVE
+        val transAlphaFrom = trans?.alpha ?: 0f
+        val transAlphaTo = if (active) LYRIC_TRANS_ACTIVE else LYRIC_TRANS_INACTIVE
         val mainFrom = main.currentTextColor
         val mainTo = if (active) accentColor else lyricMainColor
         val transFrom = trans?.currentTextColor ?: 0
-        val transTo = if (active) accentColor else lyricTransColor
-        if (mainFrom == mainTo && transFrom == transTo) return
-
+        val transTo = if (active) accentColor else lyricMainColor
         val evaluator = ArgbEvaluator()
+
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 300
-            interpolator = emphasizedDecelerate()
+            duration = LYRIC_ANIM_MS
+            interpolator = lyricInterpolator()
             addUpdateListener {
                 val f = it.animatedValue as Float
+                val scale = scaleFrom + (scaleTo - scaleFrom) * f
+                row.scaleX = scale
+                row.scaleY = scale
+                main.alpha = mainAlphaFrom + (mainAlphaTo - mainAlphaFrom) * f
+                trans?.alpha = transAlphaFrom + (transAlphaTo - transAlphaFrom) * f
                 main.setTextColor(evaluator.evaluate(f, mainFrom, mainTo) as Int)
                 if (trans != null) {
                     trans.setTextColor(evaluator.evaluate(f, transFrom, transTo) as Int)
                 }
             }
         }
-        main.tag = anim
+        row.setTag(R.id.tag_lyric_anim, anim)
         anim.start()
     }
 
@@ -899,14 +1485,15 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         if (Math.abs(clamped - from) < 2) return
         lyricScrollAnim?.cancel()
         lyricScrollAnim = ValueAnimator.ofInt(from, clamped).apply {
-            duration = 500
+            // 距离越远时长略长，避免长段跳转显得突兀
+            duration = LyricMotion.scrollDuration(clamped - from, row.height)
             interpolator = lyricInterpolator()
             addUpdateListener { lyricScroll.scrollTo(0, it.animatedValue as Int) }
             start()
         }
     }
 
-    /** 歌词滚动沿用原有曲线（源码同款缓动） */
+    /** 官方歌词内容过渡曲线：cubic-bezier(0.25,0.46,0.45,0.94) */
     private fun lyricInterpolator(): Interpolator =
         PathInterpolatorCompat.create(0.25f, 0.46f, 0.45f, 0.94f)
 

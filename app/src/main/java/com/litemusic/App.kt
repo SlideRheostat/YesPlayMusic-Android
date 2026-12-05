@@ -7,9 +7,6 @@ import androidx.appcompat.app.AppCompatDelegate
 
 class App : Application() {
 
-    /** 每个 Activity 最近一次应用的主题色：内容布局在 onCreate 后才完成，首次 resume 着色可覆盖整树 */
-    private val themedAccent = java.util.WeakHashMap<Activity, Int>()
-
     override fun onCreate() {
         super.onCreate()
         Prefs.init(this)
@@ -19,26 +16,19 @@ class App : Application() {
         // API 19/20 通过 AppCompat 解析矢量资源（布局 src、菜单、drawable 引用）
         AppCompatDelegate.setCompatVectorFromResourcesEnabled(true)
         applyTheme()
-        // 自定义主题色：首次 resume 时统一着色（覆盖 XML 主题无法运行时修改的限制）
+        // 自定义主题色：Activity 创建时安装自动注入（Factory + 层级监听），
+        // 之后所有 XML 控件和动态 addView 的控件都会自动着色，业务代码无需手动调用。
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-
-            override fun onActivityResumed(activity: Activity) {
-                val decor = activity.window?.decorView ?: return
-                val accent = com.litemusic.ui.ThemeAccent.color(activity)
-                // 同色不重复遍历；主题变更会重建 Activity，新的实例会重新着色
-                if (themedAccent[activity] == accent) return
-                themedAccent[activity] = accent
-                com.litemusic.ui.ThemeAccent.apply(decor, activity)
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                com.litemusic.ui.ThemeInjector.install(activity)
             }
 
             override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityResumed(activity: Activity) {}
             override fun onActivityPaused(activity: Activity) {}
             override fun onActivityStopped(activity: Activity) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-            override fun onActivityDestroyed(activity: Activity) {
-                themedAccent.remove(activity)
-            }
+            override fun onActivityDestroyed(activity: Activity) {}
         })
     }
 

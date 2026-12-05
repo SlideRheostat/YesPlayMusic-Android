@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -205,70 +206,194 @@ object AudioCache {
     }
 
     /**
-     * 下载并入缓存。cb 在后台线程回调：成功为缓存文件，失败/取消为 null。
-     * [isCancelled] 返回 true（如已切歌）时中止下载并删除临时文件，不浪费流量。
+     * 边下边播。
+     *
+     * 先下载约 20 秒的字节量，随后立即回调 [onReady]（本地回环代理地址）开始播放；
+     * 剩余部分继续在后台下载，完成后校验长度与音频头并落盘为正式缓存，再回调 [onComplete]。
+     * 服务器未返回 Content-Length 时退化为完整下载后再播放。
+     *
+     * [isCancelled] 返回 true（如已切歌）时中止下载：起播前删除临时文件；
+     * 起播后保留到下次启动清理，避免删除播放器仍打开的文件。
      */
-    fun fetch(song: Song, url: String, isCancelled: () -> Boolean, cb: (File?) -> Unit) {
+    fun stream(
+        song: Song,
+        url: String,
+        isCancelled: () -> Boolean,
+        onReady: (String) -> Unit,
+        onComplete: (File?) -> Unit,
+    ) {
         val id = song.id
         executor.execute {
             val target = fileFor(id)
             if (target == null) {
-                cb(null)
+                onComplete(null)
                 return@execute
             }
-            cached(id)?.let {
-                if (!metaFile(it).isFile) writeMeta(it, song)
-                cb(it)
+            cached(id)?.let { file ->
+                if (!metaFile(file).isFile) writeMeta(file, song)
+                onReady(file.absolutePath)
+                onComplete(file)
                 return@execute
             }
-            val tmp = File(target.parent, target.name + ".tmp")
-            var conn: HttpURLConnection? = null
-            try {
-                conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 15_000
-                conn.readTimeout = 30_000
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    cb(null)
-                    return@execute
-                }
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmp).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            if (isCancelled()) {
-                                tmp.delete()
-                                cb(null)
-                                return@execute
-                            }
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                        }
-                    }
-                }
+            downloadStreaming(song, url, target, isCancelled, onReady, onComplete)
+        }
+    }
+
+    private fun downloadStreaming(
+        song: Song,
+        url: String,
+        target: File,
+        isCancelled: () -> Boolean,
+        onReady: (String) -> Unit,
+        onComplete: (File?) -> Unit,
+    ) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        var conn: HttpURLConnection? = null
+        var session: AudioStreamProxy.Session? = null
+        var output: FileOutputStream? = null
+        var ready = false
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                onComplete(null)
+                return
+            }
+            val total = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+            tmp.delete()
+            val fos = FileOutputStream(tmp)
+            output = fos
+            var downloaded = 0L
+            val prefix = if (total > 0) prefixBytes(total, song.duration) else -1L
+            val canStream = total > 0 && prefix > 0L && prefix < total
+            if (canStream) {
+                session = AudioStreamProxy.start(tmp, total)
+            }
+
+            val input = conn.inputStream
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
                 if (isCancelled()) {
+                    session?.markCancelled()
+                    session?.let { AudioStreamProxy.release(it) }
                     tmp.delete()
-                    cb(null)
-                    return@execute
+                    onComplete(null)
+                    return
                 }
-                if (tmp.length() > 0 && tmp.renameTo(target)) {
-                    writeMeta(target, song)
-                    // 不淘汰刚下载成功的文件，否则缓存上限过小时会删掉待播放文件导致播放失败
-                    trim(keep = target)
-                    cb(target)
-                } else {
-                    tmp.delete()
-                    cb(null)
+                val read = input.read(buffer)
+                if (read <= 0) break
+                fos.write(buffer, 0, read)
+                downloaded += read
+                session?.advance(read.toLong())
+
+                if (session != null && !ready && downloaded >= prefix) {
+                    val mime = sniffMime(tmp)
+                    if (mime == null) {
+                        session.markFailed()
+                        AudioStreamProxy.release(session)
+                        tmp.delete()
+                        onComplete(null)
+                        return
+                    }
+                    session.mime = mime
+                    ready = true
+                    onReady(AudioStreamProxy.url(session))
                 }
-            } catch (e: Exception) {
-                tmp.delete()
-                cb(null)
-            } finally {
-                try { conn?.disconnect() } catch (_: Exception) {}
             }
+            fos.flush()
+            fos.close()
+            output = null
+
+            if (isCancelled()) {
+                session?.markCancelled()
+                session?.let { AudioStreamProxy.release(it) }
+                tmp.delete()
+                onComplete(null)
+                return
+            }
+            if (total > 0 && downloaded != total) {
+                // 长度不一致视为未完整下载：起播前删除；起播后保留给播放器读完剩余字节
+                session?.markFailed()
+                if (!ready) {
+                    tmp.delete()
+                    session?.let { AudioStreamProxy.release(it) }
+                }
+                onComplete(null)
+                return
+            }
+            if (sniffMime(tmp) == null) {
+                session?.markFailed()
+                if (!ready) {
+                    tmp.delete()
+                    session?.let { AudioStreamProxy.release(it) }
+                }
+                onComplete(null)
+                return
+            }
+
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                session?.markFailed()
+                if (!ready) {
+                    tmp.delete()
+                    session?.let { AudioStreamProxy.release(it) }
+                }
+                onComplete(null)
+                return
+            }
+            writeMeta(target, song)
+            session?.markComplete(target)
+            trim(keep = target)
+            if (!ready) {
+                // 小文件或未知长度：完整下载后才可播放
+                onReady(target.absolutePath)
+            }
+            onComplete(target)
+        } catch (_: Exception) {
+            session?.markFailed()
+            if (!ready) {
+                tmp.delete()
+                session?.let { AudioStreamProxy.release(it) }
+            }
+            onComplete(null)
+        } finally {
+            try { output?.close() } catch (_: Exception) {}
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    /** 约 20 秒对应的字节量；至少 256KB，且不超过文件总长 */
+    private fun prefixBytes(total: Long, durationMs: Long): Long {
+        if (durationMs <= 0) return minOf(total, 1024L * 1024L).coerceAtLeast(1L)
+        val estimate = (total.toDouble() * 20_000.0 / durationMs).toLong()
+        val min = minOf(total, 256L * 1024L)
+        return estimate.coerceIn(min, total)
+    }
+
+    /** 音频头嗅探：过滤 HTML/损坏文件，并决定代理返回的 MIME */
+    private fun sniffMime(file: File): String? {
+        if (!file.isFile || file.length() < 4) return null
+        val head = ByteArray(12)
+        val read = try {
+            RandomAccessFile(file, "r").use { it.read(head) }
+        } catch (_: Exception) {
+            return null
+        }
+        if (read <= 0) return null
+        val text = String(head, 0, read, Charsets.ISO_8859_1)
+        return when {
+            text.startsWith("ID3") -> "audio/mpeg"
+            head[0] == 0xFF.toByte() && (head[1].toInt() and 0xE0) == 0xE0 -> "audio/mpeg"
+            text.startsWith("fLaC") -> "audio/flac"
+            text.startsWith("OggS") -> "audio/ogg"
+            text.startsWith("RIFF") -> "audio/wav"
+            read >= 8 && text.regionMatches(4, "ftyp", 0, 4) -> "audio/mp4"
+            else -> null
         }
     }
 

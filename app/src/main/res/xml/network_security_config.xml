@@ -5,5 +5,8 @@
         <domain includeSubdomains="true">music.126.net</domain>
         <domain includeSubdomains="true">musictape.net</domain>
         <domain includeSubdomains="true">music.163.com</domain>
+        <!-- 边下边播使用的本地回环代理 -->
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
     </domain-config>
 </network-security-config>
