@@ -11,8 +11,8 @@ android {
         applicationId = "com.yesplaymusic.mobile"
         minSdk = 19
         targetSdk = 34
-        versionCode = 161
-        versionName = "3.8.19"
+        versionCode = 163
+        versionName = "3.8.21"
 
         // API 19/20 无原生 VectorDrawable：由 AppCompat 在运行时解析矢量图，
         // 布局图标与代码 setImageResource 均走兼容路径，视觉与 21+ 一致。

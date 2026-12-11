@@ -72,8 +72,9 @@ class ArtistActivity : AppCompatActivity() {
         private const val TYPE_ALBUM = 2
         private const val TYPE_HINT = 3
 
-        /** 热门歌曲展示上限（与网页端默认一致） */
+        /** 热门歌曲展示上限（与网页端默认一致）；横屏固定 4 列，12 首正好 3 行 */
         private const val HOT_SONG_LIMIT = 12
+        private const val SONG_COLUMNS = 4
     }
 
     private lateinit var recycler: RecyclerView
@@ -135,12 +136,20 @@ class ArtistActivity : AppCompatActivity() {
 
         if (isLandscape) {
             val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
-            val spanCount = (widthDp / 200).toInt().coerceIn(3, 5)
-            gridLayoutManager = GridLayoutManager(this, spanCount).apply {
+            // 专辑/EP 与首页歌单保持同一列数；歌曲固定 4 列（12 首 = 3 行 4 列）。
+            // GridLayoutManager 只有一个 spanCount，这里取两者最小公倍数作为总跨度，
+            // 再按条目类型分配跨度，从而在同一列表里实现两种列数。
+            val albumColumns = (widthDp / 180).toInt().coerceAtLeast(2)
+            val totalSpans = lcm(SONG_COLUMNS, albumColumns)
+            gridLayoutManager = GridLayoutManager(this, totalSpans).apply {
                 spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                     override fun getSpanSize(position: Int): Int {
-                        val row = rows.getOrNull(position) ?: return spanCount
-                        return if (row is ArtistRow.SongRow || row is ArtistRow.AlbumRow) 1 else spanCount
+                        val row = rows.getOrNull(position) ?: return totalSpans
+                        return when (row) {
+                            is ArtistRow.SongRow -> totalSpans / SONG_COLUMNS
+                            is ArtistRow.AlbumRow -> totalSpans / albumColumns
+                            else -> totalSpans
+                        }
                     }
                 }
             }
@@ -494,6 +503,10 @@ class ArtistActivity : AppCompatActivity() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+
+    private fun lcm(a: Int, b: Int): Int = a / gcd(a, b) * b
 
     override fun onResume() {
         super.onResume()

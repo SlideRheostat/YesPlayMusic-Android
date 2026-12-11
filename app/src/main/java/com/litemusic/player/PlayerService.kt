@@ -158,8 +158,8 @@ class PlayerService : Service() {
         }
 
         /**
-         * 播放私人FM队列：FM 忽略单曲循环与随机，播到队尾时请求补歌而不是回绕。
-         * 其余行为与 [play] 一致。
+         * 播放私人FM队列：FM 忽略随机（顺序/随机模式下都按服务端推荐顺序播放），
+         * 单曲循环照常生效；播到队尾时请求补歌而不是回绕。其余行为与 [play] 一致。
          */
         fun playFm(ctx: Context, songs: List<Song>, index: Int) {
             val s = instance
@@ -236,7 +236,7 @@ class PlayerService : Service() {
     /** 当前队列来自“已缓存的歌”：优先播放任意音质等级的本地缓存文件 */
     private var preferCached = false
 
-    /** 当前队列是否私人FM：FM 忽略单曲循环/随机，队尾请求补歌而不是回绕 */
+    /** 当前队列是否私人FM：FM 只忽略随机（始终按推荐顺序），单曲循环照常生效 */
     var fmQueue: Boolean = false
         private set
 
@@ -926,7 +926,7 @@ class PlayerService : Service() {
                     next()
                     return@setOnCompletionListener
                 }
-                if (mode == MODE_LOOP_ONE && !fmQueue) {
+                if (mode == MODE_LOOP_ONE) {
                     // 单曲循环：本次已按整首时长上报，重新创建播放器从 0 播放
                     reloadCurrent()
                 } else {

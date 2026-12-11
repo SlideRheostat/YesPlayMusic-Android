@@ -269,8 +269,8 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ### 版本信息
 
-- `versionName`: 3.8.19
-- `versionCode`: 161
+- `versionName`: 3.8.21
+- `versionCode`: 163
 - `applicationId`: `com.yesplaymusic.mobile`
 - 源码 namespace: `com.litemusic`
 
