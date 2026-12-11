@@ -52,11 +52,31 @@ object Api {
         }
     }
 
-    /** 私人FM：eapi 通道用 radio/get（personal_fm 在 eapi 下不存在），一次返回一批歌曲作为播放队列 */
+    /**
+     * 私人FM：eapi 通道用 radio/get（personal_fm 在 eapi 下不存在），一次返回一批歌曲。
+     *
+     * 该接口无分页/游标/limit 参数，返回内容由服务端按本账号近期行为（播放上报、
+     * 不喜欢、红心）决定；因此调用方一次只应消费一批，靠播放行为让服务端滚动推荐池，
+     * 不能在无行为变化时连发多次（服务端只会回同一批）。
+     */
     fun personalFm(cb: (Result<List<Song>>) -> Unit) {
         ApiClient.get("radio/get", JSONObject()) { r ->
             cb(r.map { Parser.songs(it.optJSONArray("data")) })
         }
+    }
+
+    /**
+     * 私人FM「不喜欢」：把歌曲投进垃圾桶（NCM 的 /fm_trash，内部 radio/trash/add）。
+     * 服务端据此减少同类推荐；只在本地删歌的话，下一批仍会推同样的歌。
+     */
+    fun fmTrash(song: Song) {
+        if (!Prefs.loggedIn || song.id <= 0) return
+        val d = JSONObject()
+            .put("songId", song.id)
+            .put("albumId", song.albumId)
+            .put("artistId", song.artistId)
+        // 写操作：linuxapi 优先，失败回退 eapi / weapi
+        ApiClient.getPreferLinux("radio/trash/add", d) { }
     }
 
     fun recommendSongs(cb: (Result<List<Song>>) -> Unit) {
@@ -358,7 +378,7 @@ object Api {
     /** 收藏的专辑：先 eapi，失败回退 weapi（官方通道），适应不同网络风控情况 */
     fun albumSublist(cb: (Result<List<Playlist>>) -> Unit) {
         val d = JSONObject()
-        d.put("limit", 60)
+        d.put("limit", 1000)
         d.put("offset", 0)
         d.put("total", true)
         d.put("uid", Prefs.userId)
@@ -897,6 +917,32 @@ object Api {
         }
     }
 
+    /**
+     * 校验当前登录态是否真实有效（用于启动时检查）。
+     *
+     * - 成功响应里有 profile/account：有效，并顺便自愈用户资料；
+     * - 成功响应里两者都没有：会话已被服务端清除（如远程退登），无效；
+     * - 请求失败：仅当是明确的“未登录/登录过期”错误码才判为无效，
+     *   网络异常、风控空响应等一律保留登录态，避免误退登。
+     */
+    fun verifyLogin(cb: (Boolean) -> Unit) {
+        ApiClient.get("w/nuser/account/get", JSONObject()) { r ->
+            r.onSuccess { json ->
+                val profile = json.optJSONObject("profile")
+                val account = json.optJSONObject("account")
+                if (profile != null || account != null) {
+                    saveAccount(json)
+                    cb(true)
+                } else {
+                    cb(false)
+                }
+            }.onFailure { e ->
+                val code = (e as? ApiException)?.code ?: 0
+                cb(code != 301 && code != 302 && code != 305)
+            }
+        }
+    }
+
     fun logout(cb: (Result<Boolean>) -> Unit) {
         ApiClient.getPreferLinux("logout", JSONObject()) { r ->
             Prefs.clearLogin()
@@ -905,26 +951,39 @@ object Api {
     }
 
     /**
-     * 听歌打卡：startplay（最近播放）+ play（听歌排行）。
-     * [timeSeconds] 为本次实际播放秒数，自然播完时传歌曲时长；不足 1 秒不上报。
-     * 整个流程失败静默，不影响播放。
+     * 开始播放：只上报 startplay（最近播放）。
+     * 真正起播时调用一次，不参与听歌排行计数。
      */
-    fun scrobble(songId: Long, timeSeconds: Int, sourceId: Long = 0) {
-        if (!Prefs.loggedIn || songId <= 0 || timeSeconds < 1) return
+    fun startPlay(songId: Long, sourceId: Long = 0) {
+        if (!Prefs.loggedIn || songId <= 0) return
         val base = JSONObject()
             .put("id", songId.toString())
             .put("type", "song")
             .put("mainsite", "1")
             .put("mainsiteWeb", "1")
             .put("content", "id=$sourceId")
-        val play = JSONObject(base.toString())
+        ApiClient.sendWeblog("startplay", base)
+    }
+
+    /**
+     * 有效收听结算：上报 play（听歌排行）。
+     * 仅当真实收听到足够时长时调用，避免瞬间播完或频繁切歌把排行刷高。
+     * [timeSeconds] 为本次有效播放秒数，自然播完时传歌曲时长。
+     */
+    fun finishPlay(songId: Long, timeSeconds: Int, sourceId: Long = 0) {
+        if (!Prefs.loggedIn || songId <= 0 || timeSeconds < 1) return
+        val play = JSONObject()
+            .put("id", songId.toString())
+            .put("type", "song")
+            .put("mainsite", "1")
+            .put("mainsiteWeb", "1")
+            .put("content", "id=$sourceId")
             .put("download", 0)
             .put("end", "playend")
             .put("sourceId", sourceId.toString())
             .put("time", timeSeconds)
             .put("wifi", 0)
             .put("source", "list")
-        ApiClient.sendWeblog("startplay", base)
         ApiClient.sendWeblog("play", play)
     }
 

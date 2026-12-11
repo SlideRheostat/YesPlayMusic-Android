@@ -43,18 +43,15 @@
                 android:layout_height="1dp"
                 android:layout_weight="1" />
 
-            <TextView
+            <ImageButton
                 android:id="@+id/btn_trans_toggle"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:background="@drawable/bg_circle_ripple"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:text="@string/btn_trans"
-                android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
-                android:textColor="?attr/colorOnSurfaceVariant"
-                android:visibility="gone" />
+                android:contentDescription="@string/btn_trans"
+                android:visibility="gone"
+                app:srcCompat="@drawable/ic_translate"
+                app:tint="?attr/colorOnSurfaceVariant" />
         </LinearLayout>
 
         <androidx.constraintlayout.widget.ConstraintLayout

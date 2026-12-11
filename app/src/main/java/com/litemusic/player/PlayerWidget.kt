@@ -19,6 +19,7 @@ import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.graphics.drawable.DrawableCompat
 import com.litemusic.CoverPalette
 import com.litemusic.ImageLoader
+import com.litemusic.Parser
 import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
@@ -38,6 +39,9 @@ object PlayerWidget {
     /** 封面边长（dp），与 widget_player.xml 中的封面容器保持一致 */
     private const val COVER_DP = 90
 
+    /** 封面请求尺寸（px）：与播放服务通知封面一致，尽量命中同一份缓存，冷启动也能立刻出图 */
+    private const val COVER_REQUEST_PX = 400
+
     /** 当前卡片尺寸固定的图标像素缓存，避免每次播放状态变化都重新渲染 */
     private val icons = HashMap<String, Bitmap>()
 
@@ -46,6 +50,9 @@ object PlayerWidget {
 
     /** 封面 URL + 目标尺寸 → 圆角渐变位图；播放/暂停切换时直接复用 */
     private val gradientCache = HashMap<String, Bitmap>()
+
+    /** 封面 URL + 目标尺寸 → 圆角封面位图；缓存命中时也要和背景一起下发，否则会保留上一首的封面 */
+    private val coverCache = HashMap<String, Bitmap>()
 
     /** 单张渐变位图的像素上限，避免与封面位图同批下发时超过 Binder 事务大小限制 */
     private const val MAX_GRADIENT_PIXELS = 80_000
@@ -90,6 +97,12 @@ object PlayerWidget {
             views.setViewVisibility(R.id.widget_bg, View.GONE)
         }
 
+        // 已缓存的封面也要写进主更新：部分桌面会重新 inflate，不带图片会出现空白/旧图
+        val coverPx = minOf(dp(app, COVER_DP), 320)
+        song?.cover?.let { url ->
+            coverCache["$url-$coverPx"]?.let { views.setImageViewBitmap(R.id.widget_cover, it) }
+        }
+
         views.setOnClickPendingIntent(R.id.widget_root, openPlayer(app))
         views.setOnClickPendingIntent(R.id.widget_prev, action(app, PlayerService.ACTION_PREV, 1))
         views.setOnClickPendingIntent(R.id.widget_play, action(app, PlayerService.ACTION_PLAY, 2))
@@ -128,60 +141,73 @@ object PlayerWidget {
     private fun loadCover(ctx: Context, song: Song?, size: Pair<Int, Int>) {
         val ids = widgetIds(ctx)
         if (ids.isEmpty()) return
-        if (song == null) {
+        val url = song?.cover
+        if (song == null || url.isNullOrEmpty()) {
             showPlaceholder(ctx, ids)
-            return
-        }
-        val url = song.cover
-        if (url.isNullOrEmpty()) {
-            showPlaceholder(ctx, ids)
-            return
-        }
-
-        // 1) 已有同尺寸渐变：直接应用
-        gradientCache[gradientKey(url, size)]?.let {
-            applyBackground(ctx, ids, it)
-            return
-        }
-        // 2) 已有取色结果：只重绘当前尺寸的渐变
-        paletteCache[url]?.let { base ->
-            applyPalette(ctx, ids, url, base, size)
             return
         }
 
         val coverPx = minOf(dp(ctx, COVER_DP), 320)
+        val coverKey = "$url-$coverPx"
+
+        // 封面已缓存：连同背景一次性下发。只更新背景会让桌面保留上一首的封面（不同步）
+        coverCache[coverKey]?.let { cover ->
+            pushCover(ctx, ids, cover, gradientFor(ctx, url, size))
+            return
+        }
+
         val expectedId = song.id
-        ImageLoader.bitmap(url, coverPx) { bmp ->
+        ImageLoader.bitmap(url, COVER_REQUEST_PX) { bmp ->
             val current = PlayerService.instance?.currentSong?.id ?: lastSong()?.id ?: -1L
             if (current != expectedId) return@bitmap
-            val views = RemoteViews(ctx.packageName, R.layout.widget_player)
             if (bmp == null) {
                 // 封面加载失败时回落到音符占位，避免底盘一直空着
-                views.setImageViewBitmap(
-                    R.id.widget_cover,
-                    icon(ctx, R.drawable.ic_music_note, dp(ctx, 40), 0x59FFFFFF),
-                )
-                views.setViewVisibility(R.id.widget_bg, View.GONE)
-                AppWidgetManager.getInstance(ctx).partiallyUpdateAppWidget(ids, views)
+                showPlaceholder(ctx, ids)
                 return@bitmap
             }
             // 不超过实际解出的图片尺寸，避免低密度设备上把小图放大发虚
             val coverSize = minOf(coverPx, minOf(bmp.width, bmp.height)).coerceAtLeast(1)
-            views.setImageViewBitmap(R.id.widget_cover, rounded(bmp, coverSize))
-            val base = extractPalette(bmp)
-            if (base != null) {
-                if (paletteCache.size > 64) paletteCache.clear()
-                paletteCache[url] = base
-                val gradient = gradientBitmap(ctx, base, size.first, size.second)
-                if (gradientCache.size >= 4) gradientCache.clear()
-                gradientCache[gradientKey(url, size)] = gradient
-                views.setImageViewBitmap(R.id.widget_bg, gradient)
-                views.setViewVisibility(R.id.widget_bg, View.VISIBLE)
-            } else {
-                views.setViewVisibility(R.id.widget_bg, View.GONE)
-            }
-            AppWidgetManager.getInstance(ctx).partiallyUpdateAppWidget(ids, views)
+            val cover = rounded(bmp, coverSize)
+            if (coverCache.size > 8) coverCache.clear()
+            coverCache[coverKey] = cover
+            pushCover(ctx, ids, cover, gradientFor(ctx, url, size, bmp))
         }
+    }
+
+    /**
+     * 背景渐变：命中缓存直接复用；已有取色结果则按当前尺寸重绘；
+     * 首次则在 [src] 上取色并缓存。取不到时返回 null（露出深色圆角底）。
+     */
+    private fun gradientFor(
+        ctx: Context,
+        url: String,
+        size: Pair<Int, Int>,
+        src: Bitmap? = null,
+    ): Bitmap? {
+        gradientCache[gradientKey(url, size)]?.let { return it }
+        val base = paletteCache[url] ?: src?.let { extractPalette(it) } ?: return null
+        if (paletteCache.size > 64) paletteCache.clear()
+        paletteCache[url] = base
+        val gradient = gradientBitmap(ctx, base, size.first, size.second)
+        if (gradientCache.size >= 4) gradientCache.clear()
+        gradientCache[gradientKey(url, size)] = gradient
+        return gradient
+    }
+
+    /** 封面与背景必须同批下发，避免桌面侧只收到背景而封面停留在上一首 */
+    private fun pushCover(ctx: Context, ids: IntArray, cover: Bitmap?, gradient: Bitmap?) {
+        val views = RemoteViews(ctx.packageName, R.layout.widget_player)
+        views.setImageViewBitmap(
+            R.id.widget_cover,
+            cover ?: icon(ctx, R.drawable.ic_music_note, dp(ctx, 40), 0x59FFFFFF),
+        )
+        if (gradient != null) {
+            views.setImageViewBitmap(R.id.widget_bg, gradient)
+            views.setViewVisibility(R.id.widget_bg, View.VISIBLE)
+        } else {
+            views.setViewVisibility(R.id.widget_bg, View.GONE)
+        }
+        AppWidgetManager.getInstance(ctx).partiallyUpdateAppWidget(ids, views)
     }
 
     /** 与私人 FM 完全同源的取色入口 */
@@ -192,26 +218,6 @@ object PlayerWidget {
         scaled.getPixels(pixels, 0, 32, 0, 0, 32, 32)
         if (scaled !== src) scaled.recycle()
         return CoverPalette.extract(pixels, 32, 32)
-    }
-
-    private fun applyPalette(ctx: Context, ids: IntArray, url: String, base: Int, size: Pair<Int, Int>) {
-        val gradient = gradientBitmap(ctx, base, size.first, size.second)
-        if (gradientCache.size >= 4) gradientCache.clear()
-        gradientCache[gradientKey(url, size)] = gradient
-        applyBackground(ctx, ids, gradient)
-    }
-
-    private fun applyBackground(ctx: Context, ids: IntArray, bmp: Bitmap) {
-        val views = RemoteViews(ctx.packageName, R.layout.widget_player)
-        views.setImageViewBitmap(R.id.widget_bg, bmp)
-        views.setViewVisibility(R.id.widget_bg, View.VISIBLE)
-        AppWidgetManager.getInstance(ctx).partiallyUpdateAppWidget(ids, views)
-    }
-
-    private fun hideBackground(ctx: Context, ids: IntArray) {
-        val views = RemoteViews(ctx.packageName, R.layout.widget_player)
-        views.setViewVisibility(R.id.widget_bg, View.GONE)
-        AppWidgetManager.getInstance(ctx).partiallyUpdateAppWidget(ids, views)
     }
 
     /** 无歌曲/无封面：音符占位 + 隐藏取色层（露出原深色圆角底） */
@@ -305,7 +311,7 @@ object PlayerWidget {
 
     /**
      * 服务未运行时从播放会话快照还原当前歌曲信息，让小组件仍能展示上次播放的歌。
-     * 快照里的 artists 是字符串（不是接口的数组结构），因此不能直接用 Parser。
+     * 快照里的 artists 是字符串（不是接口的数组结构），统一交给 [Parser.songSnapshot] 解析。
      */
     private fun lastSong(): Song? {
         val raw = Prefs.session
@@ -316,20 +322,7 @@ object PlayerWidget {
             if (arr.length() == 0) return null
             val idx = o.optInt("index", 0).coerceIn(0, arr.length() - 1)
             val s = arr.optJSONObject(idx) ?: return null
-            val id = s.optLong("id")
-            if (id <= 0) return null
-            Song(
-                id = id,
-                name = s.optString("name"),
-                artists = s.optString("artists"),
-                artistId = s.optLong("artistId"),
-                album = s.optString("album"),
-                albumId = s.optLong("albumId"),
-                duration = s.optLong("duration"),
-                cover = s.optString("cover").takeIf { it.isNotEmpty() },
-                fee = s.optInt("fee"),
-                offline = s.optBoolean("offline"),
-            )
+            Parser.songSnapshot(s).takeIf { it.id > 0 }
         } catch (_: Exception) {
             null
         }

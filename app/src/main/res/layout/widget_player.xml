@@ -36,7 +36,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:contentDescription="@null"
-                android:padding="2dp"
                 android:scaleType="centerCrop" />
         </FrameLayout>
 
@@ -92,35 +91,54 @@
                         android:scaleType="centerInside" />
                 </FrameLayout>
 
-                <ImageView
-                    android:id="@+id/widget_play"
+                <!-- 每个按钮固定 40dp 见方：按压高亮是 oval，视图被拉伸会变成椭圆 -->
+                <FrameLayout
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_widget_button"
-                    android:contentDescription="@string/widget_play"
-                    android:padding="6dp"
-                    android:scaleType="centerInside" />
+                    android:layout_weight="1">
 
-                <ImageView
-                    android:id="@+id/widget_next"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_widget_button"
-                    android:contentDescription="@string/widget_next"
-                    android:padding="6dp"
-                    android:scaleType="centerInside" />
+                    <ImageView
+                        android:id="@+id/widget_play"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_widget_button"
+                        android:contentDescription="@string/widget_play"
+                        android:padding="6dp"
+                        android:scaleType="centerInside" />
+                </FrameLayout>
 
-                <ImageView
-                    android:id="@+id/widget_like"
+                <FrameLayout
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_widget_button"
-                    android:contentDescription="@string/widget_like"
-                    android:padding="6dp"
-                    android:scaleType="centerInside" />
+                    android:layout_weight="1">
+
+                    <ImageView
+                        android:id="@+id/widget_next"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_widget_button"
+                        android:contentDescription="@string/widget_next"
+                        android:padding="6dp"
+                        android:scaleType="centerInside" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1">
+
+                    <ImageView
+                        android:id="@+id/widget_like"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_widget_button"
+                        android:contentDescription="@string/widget_like"
+                        android:padding="6dp"
+                        android:scaleType="centerInside" />
+                </FrameLayout>
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

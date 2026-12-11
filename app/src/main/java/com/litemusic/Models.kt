@@ -90,6 +90,36 @@ object Parser {
         return out
     }
 
+    /**
+     * 解析播放会话快照里的歌曲（PlayerService.saveSession 写入的结构）。
+     * 快照里 artists / album 是字符串、cover 在顶层，与接口的 ar/al 结构不同，
+     * 直接走 [song] 会丢掉歌手与封面（表现为恢复播放后小组件/播放页没有封面）。
+     */
+    fun songSnapshot(o: JSONObject): Song {
+        val list = ArrayList<Pair<Long, String>>()
+        o.optJSONArray("artistList")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val pair = arr.optJSONArray(i) ?: continue
+                val id = pair.optLong(0)
+                val name = pair.optString(1)
+                if (id > 0 && name.isNotEmpty()) list.add(id to name)
+            }
+        }
+        return Song(
+            id = o.optLong("id"),
+            name = o.optString("name"),
+            artists = o.optString("artists"),
+            artistId = o.optLong("artistId"),
+            artistList = list,
+            album = o.optString("album"),
+            albumId = o.optLong("albumId"),
+            duration = o.optLong("duration"),
+            cover = o.optString("cover").takeIf { it.isNotEmpty() },
+            fee = o.optInt("fee"),
+            offline = o.optBoolean("offline"),
+        )
+    }
+
     fun playlist(o: JSONObject): Playlist {
         return Playlist(
             id = o.optLong("id"),

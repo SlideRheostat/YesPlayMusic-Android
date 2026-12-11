@@ -271,7 +271,10 @@ object ThemeAccent {
                 v.thumbTintList = ColorStateList.valueOf(accent)
                 v.trackTintList = ColorStateList.valueOf(withAlpha(container, 0xB3))
             }
-            is LinearProgressIndicator -> v.setIndicatorColor(accent)
+            // 业务指定过颜色的进度条（播放页用封面取色）优先，其余仍跟随主题色
+            is LinearProgressIndicator -> v.setIndicatorColor(
+                (v.getTag(R.id.tag_custom_indicator) as? Int) ?: accent
+            )
             is LoadingBar -> v.setAccent(accent)
             is MiniProgressRing -> v.setAccent(accent)
             is Chip -> {
@@ -308,9 +311,10 @@ object ThemeAccent {
             is MaterialButton -> {
                 val bgTint = ViewCompat.getBackgroundTintList(v)
                 if (v.strokeWidth > 0) {
-                    // 描边按钮：文字与“选中”底色使用主题色
+                    // 描边按钮：文字、图标与“选中”底色使用主题色，外框也用主题色
                     // （歌词字号快捷键不可选中，仅文字变色；排行筛选选中时填充容器色）
                     val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+                    v.strokeColor = ColorStateList.valueOf(accent)
                     ViewCompat.setBackgroundTintList(
                         v, ColorStateList(states, intArrayOf(container, Color.TRANSPARENT))
                     )

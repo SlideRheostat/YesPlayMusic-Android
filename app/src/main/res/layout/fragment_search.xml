@@ -5,16 +5,16 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:paddingStart="16dp"
-    android:paddingTop="12dp"
-    android:paddingEnd="16dp">
+    android:paddingTop="12dp">
 
     <!-- 搜索框：普通 EditText + 圆角容器，文字与光标在框内严格竖直居中；
          关闭浮动 hint，提示文字用独立 TextView 原地淡出/淡入 -->
     <FrameLayout
         android:id="@+id/search_box"
         android:layout_width="match_parent"
-        android:layout_height="56dp">
+        android:layout_height="56dp"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp">
 
         <LinearLayout
             android:id="@+id/search_layout"
@@ -67,7 +67,9 @@
         android:id="@+id/label_search_object"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="12dp"
+        android:layout_marginEnd="16dp"
         android:text="@string/search_object"
         android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
         android:textColor="?attr/colorOnSurfaceVariant" />
@@ -77,6 +79,8 @@
         android:id="@+id/type_group"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
         app:chipSpacingHorizontal="8dp"
         app:chipSpacingVertical="8dp"
         app:selectionRequired="true"
@@ -121,7 +125,9 @@
         android:id="@+id/label_search_filter"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="8dp"
+        android:layout_marginEnd="16dp"
         android:text="@string/search_filter"
         android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
         android:textColor="?attr/colorOnSurfaceVariant" />
@@ -131,6 +137,8 @@
         android:id="@+id/scope_group"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
         app:chipSpacingHorizontal="8dp"
         app:chipSpacingVertical="8dp"
         app:selectionRequired="true"
@@ -175,7 +183,9 @@
         android:id="@+id/label_history"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="12dp"
+        android:layout_marginEnd="16dp"
         android:text="@string/search_history"
         android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
         android:textColor="?attr/colorOnSurfaceVariant"
@@ -186,7 +196,9 @@
         android:id="@+id/history_group"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="4dp"
+        android:layout_marginEnd="16dp"
         android:visibility="gone"
         app:chipSpacingHorizontal="8dp"
         app:chipSpacingVertical="8dp"
@@ -196,7 +208,9 @@
         android:id="@+id/empty_tip"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="32dp"
+        android:layout_marginEnd="16dp"
         android:gravity="center"
         android:text="@string/search_home_tip"
         android:textAppearance="@style/TextAppearance.Material3.BodyMedium"

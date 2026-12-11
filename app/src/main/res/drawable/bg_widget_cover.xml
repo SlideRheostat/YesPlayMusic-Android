@@ -1,10 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 封面底盘：圆角矩形，封面未加载或加载失败时保持与图片一致的轮廓 -->
+<!-- 封面底盘：圆角矩形，封面未加载或加载失败时保持与图片一致的轮廓。
+     不加描边：描边会在线条外露出一圈浅色边框，封面加载后仍可见。 -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
     <solid android:color="#33141416" />
     <corners android:radius="16dp" />
-    <stroke
-        android:width="1dp"
-        android:color="#26FFFFFF" />
 </shape>

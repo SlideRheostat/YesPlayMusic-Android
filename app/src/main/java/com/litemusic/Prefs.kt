@@ -195,6 +195,8 @@ object Prefs {
         sp.edit().putString("searchHistory", arr.toString()).apply()
     }
 
+    // ---- 私人FM 近期播放记录已移除：推荐池由服务端按播放行为滚动，客户端不再本地去重 ----
+
     fun clearLogin() {
         sp.edit().remove("musicU").remove("csrf").remove("userId")
             .remove("nickname").remove("avatar").remove("vipType")

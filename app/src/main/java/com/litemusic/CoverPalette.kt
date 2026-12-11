@@ -40,22 +40,7 @@ object CoverPalette {
     fun extract(pixels: IntArray, width: Int, height: Int): Int? {
         if (width <= 0 || height <= 0 || pixels.isEmpty()) return null
 
-        val counts = HashMap<Int, Int>()
-        val satSum = HashMap<Int, Float>()
-        for (p in pixels) {
-            if (alpha(p) < 200) continue
-            val r = red(p)
-            val g = green(p)
-            val b = blue(p)
-            val max = maxOf(r, g, b)
-            val min = minOf(r, g, b)
-            val lum = 0.299f * r + 0.587f * g + 0.114f * b
-            if (lum > 235f || lum < 15f) continue
-            val sat = if (max == 0) 0f else (max - min) / max.toFloat()
-            val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
-            counts[key] = (counts[key] ?: 0) + 1
-            satSum[key] = (satSum[key] ?: 0f) + sat
-        }
+        val (counts, satSum) = bucketize(pixels)
         if (counts.isEmpty()) return null
 
         // 优先选择“面积足够 + 饱和度较高”的色块；避免大面积灰白背景压过少量鲜明主色
@@ -75,10 +60,7 @@ object CoverPalette {
         }
         if (best < 0) return null
 
-        val r = (((best shr 8) and 0xF) shl 4) + 8
-        val g = (((best shr 4) and 0xF) shl 4) + 8
-        val b = ((best and 0xF) shl 4) + 8
-        val hsv = rgbToHsv(r.coerceAtMost(255), g.coerceAtMost(255), b.coerceAtMost(255))
+        val hsv = bucketColor(best)
         if (hsv[1] < 0.10f) {
             // 近灰封面：用中性深灰，避免强行染色产生怪异色相
             hsv[1] = 0f
@@ -89,6 +71,74 @@ object CoverPalette {
         }
         return ensureWhiteTextContrast(hsvToColor(hsv))
     }
+
+    /**
+     * 提取用作“页面前景色”（进度条、当前歌词行）的封面强调色：
+     * 与 [extract] 不同，这里优先保证取到的颜色足够鲜明，避免黑白/灰底封面
+     * 只取到大面积中性色导致强调色变成灰色；面积占比降到 2%，
+     * 按“饱和度平方 × 面积”打分。仍取不到彩色时回落中性灰，交由调用方按背景适配。
+     */
+    fun extractAccent(pixels: IntArray, width: Int, height: Int): Int? {
+        if (width <= 0 || height <= 0 || pixels.isEmpty()) return null
+        val (counts, satSum) = bucketize(pixels)
+        if (counts.isEmpty()) return null
+
+        var total = 0
+        for (c in counts.values) total += c
+        val minCount = (total * 0.02f).toInt().coerceAtLeast(1)
+        var best = -1
+        var bestScore = -1f
+        for ((key, count) in counts) {
+            if (count < minCount) continue
+            val sat = (satSum[key] ?: 0f) / count
+            val score = count * (sat * sat * 4f + 0.01f)
+            if (score > bestScore) {
+                bestScore = score
+                best = key
+            }
+        }
+        if (best < 0) return null
+
+        val hsv = bucketColor(best)
+        if (hsv[1] < 0.12f) {
+            hsv[1] = 0f
+            hsv[2] = GRAY_VALUE
+        } else {
+            hsv[1] = hsv[1].coerceIn(0.42f, 0.85f)
+            hsv[2] = hsv[2].coerceIn(0.35f, 0.75f)
+        }
+        return hsvToColor(hsv)
+    }
+
+    /** 过滤半透明/过亮/过暗像素后按 4bit/通道分桶，返回面积与饱和度累加 */
+    private fun bucketize(pixels: IntArray): Pair<HashMap<Int, Int>, HashMap<Int, Float>> {
+        val counts = HashMap<Int, Int>()
+        val satSum = HashMap<Int, Float>()
+        for (p in pixels) {
+            if (alpha(p) < 200) continue
+            val r = red(p)
+            val g = green(p)
+            val b = blue(p)
+            val max = maxOf(r, g, b)
+            val min = minOf(r, g, b)
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            if (lum > 235f || lum < 15f) continue
+            val sat = if (max == 0) 0f else (max - min) / max.toFloat()
+            val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
+            counts[key] = (counts[key] ?: 0) + 1
+            satSum[key] = (satSum[key] ?: 0f) + sat
+        }
+        return counts to satSum
+    }
+
+    /** 分桶键（4bit/通道）还原为该桶中心的 HSV */
+    private fun bucketColor(key: Int): FloatArray {
+        val r = (((key shr 8) and 0xF) shl 4) + 8
+        val g = (((key shr 4) and 0xF) shl 4) + 8
+        val b = ((key and 0xF) shl 4) + 8
+        return rgbToHsv(r.coerceAtMost(255), g.coerceAtMost(255), b.coerceAtMost(255))
+    }
+
 
     /** 渐变两端颜色：左上偏亮、右下偏暗（私人 FM 与小组件共用） */
     fun gradientColors(base: Int): IntArray = intArrayOf(
@@ -109,19 +159,55 @@ object CoverPalette {
         return c
     }
 
-    /** 与白色前景的 WCAG 对比度 */
-    fun whiteContrast(color: Int): Float {
-        fun linear(channel: Int): Float {
-            val s = channel / 255f
-            return if (s <= 0.03928f) s / 12.92f else ((s + 0.055f) / 1.055f).let {
-                Math.pow(it.toDouble(), 2.4).toFloat()
-            }
+    /** sRGB 单通道线性化（WCAG 相对亮度用） */
+    private fun linear(channel: Int): Float {
+        val s = channel / 255f
+        return if (s <= 0.03928f) s / 12.92f else ((s + 0.055f) / 1.055f).let {
+            Math.pow(it.toDouble(), 2.4).toFloat()
         }
-        val lum = 0.2126f * linear(red(color)) +
-            0.7152f * linear(green(color)) +
-            0.0722f * linear(blue(color))
-        return 1.05f / (lum + 0.05f)
     }
+
+    /** WCAG 相对亮度（0..1） */
+    fun luminance(color: Int): Float =
+        0.2126f * linear(red(color)) + 0.7152f * linear(green(color)) + 0.0722f * linear(blue(color))
+
+    /** 两色 WCAG 对比度（1..21） */
+    fun contrastRatio(a: Int, b: Int): Float {
+        val la = luminance(a)
+        val lb = luminance(b)
+        return (maxOf(la, lb) + 0.05f) / (minOf(la, lb) + 0.05f)
+    }
+
+    /**
+     * 把封面主色适配成“页面背景上的前景色”（进度条、当前歌词行）：
+     * 深色背景提亮、浅色背景压暗，直到与背景的对比度达到 minContrast；
+     * 优先只调整明度，明度到顶（或到底）仍不足时再降低饱和度向白色靠拢。
+     */
+    fun ensureForegroundContrast(color: Int, background: Int, minContrast: Float = 4.5f): Int {
+        val hsv = rgbToHsv(red(color), green(color), blue(color))
+        val lift = luminance(background) < 0.18f
+        var v = hsv[2]
+        var s = hsv[1]
+        var c = color
+        var guard = 0
+        while (contrastRatio(c, background) < minContrast && guard++ < 80) {
+            if (lift) {
+                // 深色背景：先提亮，白色仍不足则去饱和
+                if (v < 1f) v = (v + 0.02f).coerceAtMost(1f) else s = (s - 0.02f).coerceAtLeast(0f)
+            } else {
+                // 浅色背景：先压暗，纯黑已经是最暗
+                if (v > 0f) v = (v - 0.02f).coerceAtLeast(0f) else break
+            }
+            hsv[1] = s
+            hsv[2] = v
+            c = hsvToColor(hsv)
+            if (lift && v >= 1f && s <= 0f) break
+        }
+        return c
+    }
+
+    /** 与白色前景的 WCAG 对比度 */
+    fun whiteContrast(color: Int): Float = 1.05f / (luminance(color) + 0.05f)
 
     /** 按比例线性混合两种颜色 */
     fun blend(from: Int, to: Int, t: Float): Int {

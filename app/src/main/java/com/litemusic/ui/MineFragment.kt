@@ -1,12 +1,14 @@
 package com.litemusic.ui
 
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.InputType
+import android.view.GestureDetector
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -19,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.Fragment
+import androidx.core.widget.ImageViewCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -37,6 +40,7 @@ import com.litemusic.Prefs
 import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
+import com.litemusic.player.PlayerWidget
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -91,12 +95,15 @@ class MineFragment : Fragment() {
     /** 已写入的标签颜色，避免滚动时每帧重复 setTextColor 触发重绘 */
     private val tabColorCache = HashMap<Int, Int>()
 
-    // 横屏：四个分类页各自一个 RecyclerView，由 ViewPager2 承载
+    // 横屏：五个分类页各自一个 RecyclerView，由 ViewPager2 承载
     private var pager: ViewPager2? = null
     private var playlistPage: LibPageAdapter? = null
     private var albumPage: LibPageAdapter? = null
     private var artistPage: LibPageAdapter? = null
+    private var historyPage: LibPageAdapter? = null
     private var rankPage: LibPageAdapter? = null
+    /** 历史页当前展示的歌曲，点击行时用它整队播放 */
+    private var historySongs: List<Song> = emptyList()
     private var fakeDragging = false
     private var dragProgress = 0f
     private var heroSongsShown: List<Song> = emptyList()
@@ -182,13 +189,15 @@ class MineFragment : Fragment() {
         !p.history && !p.subscribed && p.creatorId > 0 && p.creatorId == Prefs.userId
 
     private fun confirmDeletePlaylist(p: Playlist, onCancel: () -> Unit = {}) {
-        MaterialAlertDialogBuilder(requireContext())
+        val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.delete_playlist)
             .setMessage(getString(R.string.delete_playlist_confirm, p.name))
             .setPositiveButton(R.string.delete) { _, _ -> deletePlaylistDirect(p) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> onCancel() }
             .setOnCancelListener { onCancel() }
             .show()
+        // 对话框是独立窗口，需单独注入自定义主题色，否则按钮残留默认红
+        ThemeAccent.applyDialog(dialog, requireContext())
     }
 
     /** 长按进度走满后直接删除自建歌单 */
@@ -244,10 +253,11 @@ class MineFragment : Fragment() {
             }
         }
 
-        // 四个分类页：各自持有独立数据，由 ViewPager2 承载并跟手滚动
+        // 五个分类页：各自持有独立数据，由 ViewPager2 承载并跟手滚动
         playlistPage = LibPageAdapter(SECTION_PLAYLIST)
         albumPage = LibPageAdapter(SECTION_ALBUM)
         artistPage = LibPageAdapter(SECTION_ARTIST)
+        historyPage = LibPageAdapter(SECTION_HISTORY)
         rankPage = LibPageAdapter(SECTION_RANKING)
 
         pager = view.findViewById<ViewPager2>(R.id.library_pager)?.apply {
@@ -286,6 +296,7 @@ class MineFragment : Fragment() {
                         // 滑动过程由 onPageScrolled 做渐变，停稳后再精确落色
                         if (!transitionActive) updateTabColors()
                         if (position == TAB_RANKING && !rankLoaded) loadRanking()
+                        if (position == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
                     }
                 }
 
@@ -342,9 +353,11 @@ class MineFragment : Fragment() {
             transitionActive = true
             suppressTabColors = true
             if (index == TAB_RANKING && !rankLoaded) loadRanking()
+            if (index == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
             collapseThenScroll(index, p)
         } else {
             if (index == TAB_RANKING && !rankLoaded) loadRanking()
+            if (index == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
             suppressTabColors = false
             currentTab = index
             updateTabColors()
@@ -677,6 +690,7 @@ class MineFragment : Fragment() {
         TAB_PLAYLISTS -> playlistPage
         TAB_ALBUMS -> albumPage
         TAB_ARTISTS -> artistPage
+        TAB_HISTORY -> historyPage
         else -> rankPage
     }
 
@@ -970,6 +984,7 @@ class MineFragment : Fragment() {
             playlistPage?.submit(buildPlaylistRows())
             albumPage?.submit(buildAlbumRows())
             artistPage?.submit(buildArtistRows())
+            historyPage?.submit(buildHistoryRows())
             rankPage?.submit(buildRankRows())
         } else {
             rows = buildRows()
@@ -994,8 +1009,6 @@ class MineFragment : Fragment() {
                 if (playlists.isEmpty()) {
                     rows.add(Row(TYPE_HINT, title = if (playlistsFailed) getString(R.string.load_failed) else getString(R.string.no_playlists)))
                 }
-                // 历史记录固定放在歌单最后
-                rows.add(Row(TYPE_ITEM, item = HistoryStore.playlist(requireContext()), section = SECTION_PLAYLIST))
                 rows.add(Row(TYPE_NEW_PLAYLIST))
             }
             SECTION_ALBUM -> {
@@ -1010,6 +1023,7 @@ class MineFragment : Fragment() {
                     rows.add(Row(TYPE_HINT, title = if (artistsFailed) getString(R.string.load_failed) else getString(R.string.no_followed_artists)))
                 }
             }
+            SECTION_HISTORY -> rows.addAll(buildHistoryRows())
             else -> rows.addAll(buildRankRows())
         }
         return rows
@@ -1026,9 +1040,21 @@ class MineFragment : Fragment() {
         if (playlists.isEmpty()) {
             rows.add(Row(TYPE_HINT, title = if (playlistsFailed) getString(R.string.load_failed) else getString(R.string.no_playlists)))
         }
-        // 历史记录固定放在歌单最后
-        rows.add(Row(TYPE_ITEM, item = HistoryStore.playlist(requireContext()), section = SECTION_PLAYLIST))
         rows.add(Row(TYPE_NEW_PLAYLIST))
+        return rows
+    }
+
+    /** 历史页：本地最近 50 首不重复歌曲，按最近播放倒序 */
+    private fun buildHistoryRows(): List<Row> {
+        historySongs = HistoryStore.songs()
+        val rows = ArrayList<Row>(historySongs.size)
+        if (historySongs.isEmpty()) {
+            rows.add(Row(TYPE_HINT, title = getString(R.string.history_empty)))
+        } else {
+            for ((i, s) in historySongs.withIndex()) {
+                rows.add(Row(TYPE_HISTORY_SONG, song = s, rankIndex = i))
+            }
+        }
         return rows
     }
 
@@ -1078,7 +1104,7 @@ class MineFragment : Fragment() {
 
     // ---------- 适配器 ----------
 
-    /** ViewPager2 的 4 个页面，每页一个独立 RecyclerView */
+    /** ViewPager2 的 5 个页面，每页一个独立 RecyclerView */
     private inner class LibraryPagerAdapter :
         RecyclerView.Adapter<LibraryPagerAdapter.PageVH>() {
 
@@ -1101,7 +1127,7 @@ class MineFragment : Fragment() {
             val density = parent.resources.displayMetrics.density
             rv.setPadding(0, (8 * density).toInt(), 0, (96 * density).toInt())
             val page = pageAdapterFor(viewType)
-            if (viewType == TAB_RANKING) {
+            if (viewType == TAB_RANKING || viewType == TAB_HISTORY) {
                 rv.layoutManager = LinearLayoutManager(parent.context)
             } else {
                 rv.layoutManager = GridLayoutManager(parent.context, landColumns).apply {
@@ -1144,6 +1170,7 @@ class MineFragment : Fragment() {
                 TYPE_DIVIDER -> DividerVH(inf.inflate(R.layout.item_divider, parent, false))
                 TYPE_DIVIDER_VERTICAL -> DividerVH(inf.inflate(R.layout.item_divider_vertical, parent, false))
                 TYPE_NEW_PLAYLIST -> NewPlaylistVH(inf.inflate(R.layout.item_new_playlist, parent, false))
+                TYPE_HISTORY_SONG -> RowVH(inf.inflate(R.layout.item_song, parent, false))
                 else -> CollectionCardVH(inf.inflate(R.layout.item_playlist, parent, false))
             }
         }
@@ -1165,6 +1192,7 @@ class MineFragment : Fragment() {
                 is RankFilterVH -> bindRankFilter(h)
                 is RankVH -> bindRankRow(h, row)
                 is NewPlaylistVH -> bindNewPlaylist(h)
+                is RowVH -> bindHistorySong(h, row)
                 is CollectionCardVH -> bindCollectionCard(h, row)
             }
         }
@@ -1200,7 +1228,7 @@ class MineFragment : Fragment() {
                 is RankFilterVH -> bindRankFilter(h)
                 is RankVH -> bindRankRow(h, row)
                 is NewPlaylistVH -> bindNewPlaylist(h)
-                is RowVH -> bindItem(h, row)
+                is RowVH -> if (row.type == TYPE_HISTORY_SONG) bindHistorySong(h, row) else bindItem(h, row)
             }
         }
     }
@@ -1246,6 +1274,7 @@ class MineFragment : Fragment() {
     private fun sectionLabel(section: Int): String = when (section) {
         SECTION_ALBUM -> getString(R.string.tab_albums)
         SECTION_ARTIST -> getString(R.string.tab_artists)
+        SECTION_HISTORY -> getString(R.string.tab_history)
         SECTION_RANKING -> getString(R.string.listen_ranking)
         else -> getString(R.string.tab_playlists)
     }
@@ -1256,12 +1285,14 @@ class MineFragment : Fragment() {
             getString(R.string.tab_playlists),
             getString(R.string.tab_albums),
             getString(R.string.tab_artists),
+            getString(R.string.tab_history),
             getString(R.string.listen_ranking),
         )
         val checked = when (portraitSection) {
             SECTION_ALBUM -> 1
             SECTION_ARTIST -> 2
-            SECTION_RANKING -> 3
+            SECTION_HISTORY -> 3
+            SECTION_RANKING -> 4
             else -> 0
         }
         val dialog = MaterialAlertDialogBuilder(requireContext())
@@ -1271,7 +1302,8 @@ class MineFragment : Fragment() {
                 portraitSection = when (which) {
                     1 -> SECTION_ALBUM
                     2 -> SECTION_ARTIST
-                    3 -> SECTION_RANKING
+                    3 -> SECTION_HISTORY
+                    4 -> SECTION_RANKING
                     else -> SECTION_PLAYLIST
                 }
                 if (portraitSection == SECTION_RANKING && !rankLoaded) loadRanking()
@@ -1408,6 +1440,113 @@ class MineFragment : Fragment() {
         }
     }
 
+    /** 历史页行：与其他歌单的歌曲条目一致，横屏带专辑列，横竖屏都带收藏爱心 */
+    private fun bindHistorySong(h: RowVH, row: Row) {
+        val song = row.song ?: return
+        h.itemView.tag = song.id
+        h.name.text = song.name
+        h.artist.text = song.artists
+        ImageLoader.load(h.cover, song.cover, 120)
+        // 横屏专辑列与歌单歌曲行保持同一套列宽与样式
+        h.albumColumn?.let { col ->
+            if (song.album.isEmpty()) {
+                col.visibility = View.GONE
+            } else {
+                col.visibility = View.VISIBLE
+                col.text = song.album
+            }
+        }
+        h.itemView.setOnTouchListener(null)
+        h.itemView.setOnLongClickListener(null)
+        attachSongRowClicks(h.itemView, h.albumColumn, song) {
+            val idx = historySongs.indexOfFirst { it.id == song.id }
+            if (idx >= 0) PlayerService.play(h.itemView.context, historySongs, idx)
+        }
+        bindLike(h, song)
+    }
+
+    /**
+     * 歌曲行统一手势（历史/排行）：单击播放；双击专辑列打开专辑，双击其余区域打开歌手。
+     * 与 [SongAdapter] 的整行手势保持一致，避免重复实现。
+     */
+    private fun attachSongRowClicks(
+        v: View,
+        albumColumn: TextView?,
+        song: Song,
+        onSingleTap: () -> Unit,
+    ) {
+        val detector = GestureDetector(v.context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                onSingleTap()
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                val ctx = v.context
+                val onAlbum = albumColumn != null &&
+                    albumColumn.visibility == View.VISIBLE && e.x >= albumColumn.left
+                if (onAlbum) {
+                    if (song.albumId > 0) {
+                        ctx.startActivity(PlaylistActivity.album(ctx, song.albumId, song.album))
+                    }
+                } else {
+                    ArtistActivity.openFromSong(ctx, song)
+                }
+                return true
+            }
+        })
+        v.setOnClickListener { }
+        v.setOnLongClickListener(null)
+        v.setOnTouchListener { _, e ->
+            detector.onTouchEvent(e)
+            false
+        }
+    }
+
+    /** 收藏爱心：空心/实心切换与主题色与歌单歌曲条目保持一致 */
+    private fun bindLike(h: RowVH, song: Song) {
+        h.like.visibility = View.VISIBLE
+        h.like.setImageResource(
+            if (LikedStore.contains(song.id)) R.drawable.ic_heart_filled else R.drawable.ic_heart
+        )
+        val tint = ColorStateList.valueOf(
+            MaterialColors.getColor(h.like, com.google.android.material.R.attr.colorOnSurfaceVariant)
+        )
+        ImageViewCompat.setImageTintList(h.like, tint)
+        h.like.setOnClickListener {
+            if (!Prefs.loggedIn) {
+                Toast.makeText(requireContext(), R.string.not_logged_in, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            // 以最新收藏状态取反，避免连续点击沿用绑定时的旧快照
+            val now = !LikedStore.contains(song.id)
+            Api.like(song.id, now) { r ->
+                if (!isAdded) return@like
+                if (r.isSuccess) {
+                    LikedStore.setLiked(song.id, now)
+                    // 同步桌面小组件的红心状态
+                    PlayerWidget.update(requireContext())
+                    // 行可能已被复用，仅当仍绑定这首歌时才更新图标
+                    if (h.itemView.tag == song.id) {
+                        h.like.setImageResource(
+                            if (now) R.drawable.ic_heart_filled else R.drawable.ic_heart
+                        )
+                        ImageViewCompat.setImageTintList(h.like, tint)
+                    }
+                    Toast.makeText(
+                        requireContext(),
+                        if (now) R.string.favorited else R.string.unfavorited,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    Toast.makeText(requireContext(), r.exceptionOrNull()?.message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     /** 本地封面（历史记录）直接显示资源，网络封面走图片缓存 */
     private fun loadPlaylistCover(iv: ImageView, p: Playlist, size: Int) {
         if (p.localCover != 0) {
@@ -1485,10 +1624,20 @@ class MineFragment : Fragment() {
         h.artist.text = item.song.artists
         h.count.text = getString(R.string.play_count_times, item.playCount)
         ImageLoader.load(h.cover, item.song.cover, 120)
-        h.itemView.setOnClickListener {
+        // 横屏排行行带独立专辑列，竖屏布局没有该控件
+        h.albumColumn?.let { col ->
+            if (item.song.album.isEmpty()) {
+                col.visibility = View.GONE
+            } else {
+                col.visibility = View.VISIBLE
+                col.text = item.song.album
+            }
+        }
+        h.itemView.setOnClickListener(null)
+        attachSongRowClicks(h.itemView, h.albumColumn, item.song) {
             val list = rankList().map { it.song }
             if (row.rankIndex in list.indices) {
-                PlayerService.play(it.context, list, row.rankIndex)
+                PlayerService.play(h.itemView.context, list, row.rankIndex)
             }
         }
     }
@@ -1527,6 +1676,8 @@ class MineFragment : Fragment() {
         val name: TextView = v.findViewById(R.id.name)
         val artist: TextView = v.findViewById(R.id.artist)
         val count: TextView = v.findViewById(R.id.play_count)
+        /** 横屏排行行独有的专辑列；竖屏布局没有该控件时为 null */
+        val albumColumn: TextView? = v.findViewById(R.id.album_column)
     }
 
     private class SectionVH(v: View) : RecyclerView.ViewHolder(v) {
@@ -1541,6 +1692,8 @@ class MineFragment : Fragment() {
         val name: TextView = v.findViewById(R.id.name)
         val artist: TextView = v.findViewById(R.id.artist)
         val like: ImageView = v.findViewById(R.id.btn_like)
+        /** 横屏歌曲行独有的专辑列；竖屏布局没有该控件时为 null */
+        val albumColumn: TextView? = v.findViewById(R.id.album_column)
     }
 
     private class HeroSongVH(v: View) : RecyclerView.ViewHolder(v) {
@@ -1570,14 +1723,15 @@ class MineFragment : Fragment() {
     }
 
     private companion object {
-        /** 分类条四个文字项，顺序与内容页签一致 */
+        /** 分类条五个文字项，顺序与内容页签一致 */
         val TAB_IDS = intArrayOf(
             R.id.tab_item_playlists,
             R.id.tab_item_albums,
             R.id.tab_item_artists,
+            R.id.tab_item_history,
             R.id.tab_item_ranking,
         )
-        const val TAB_COUNT = 4
+        const val TAB_COUNT = 5
 
         /** 英雄区右侧歌曲网格列数 */
         const val HERO_COLUMNS = 2
@@ -1594,16 +1748,19 @@ class MineFragment : Fragment() {
         const val TYPE_DIVIDER = 6
         const val TYPE_DIVIDER_VERTICAL = 7
         const val TYPE_NEW_PLAYLIST = 8
+        const val TYPE_HISTORY_SONG = 9
 
         const val SECTION_PLAYLIST = 1
         const val SECTION_ALBUM = 2
         const val SECTION_ARTIST = 3
         const val SECTION_RANKING = 4
+        const val SECTION_HISTORY = 5
 
         const val TAB_PLAYLISTS = 0
         const val TAB_ALBUMS = 1
         const val TAB_ARTISTS = 2
-        const val TAB_RANKING = 3
+        const val TAB_HISTORY = 3
+        const val TAB_RANKING = 4
 
         const val RANK_WEEK = 0
         const val RANK_ALL = 1
@@ -1618,4 +1775,5 @@ private data class Row(
     val section: Int = 0,
     val rankItem: PlayRecordItem? = null,
     val rankIndex: Int = 0,
+    val song: Song? = null,
 )

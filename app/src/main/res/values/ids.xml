@@ -4,4 +4,6 @@
     <item name="tag_theme_accent" type="id" />
     <!-- 歌词行动画：同一行连续触发时取消上一次动画 -->
     <item name="tag_lyric_anim" type="id" />
+    <!-- 业务自定义的进度条颜色（播放页进度条使用封面取色），优先于主题色 -->
+    <item name="tag_custom_indicator" type="id" />
 </resources>

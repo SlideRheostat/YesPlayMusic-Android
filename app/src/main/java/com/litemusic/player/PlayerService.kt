@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import com.litemusic.Api
 import com.litemusic.AudioCache
@@ -44,6 +45,7 @@ class PlayerService : Service() {
     }
 
     companion object {
+        private const val TAG = "LiteMusic-Player"
         const val ACTION_PLAY = "litemusic.PLAY"
         const val ACTION_RESUME = "litemusic.RESUME"
         const val ACTION_PAUSE = "litemusic.PAUSE"
@@ -56,7 +58,29 @@ class PlayerService : Service() {
         const val MODE_LOOP_ONE = 1
         const val MODE_SHUFFLE = 2
 
+        /**
+         * 中途切歌时，真实播放不足该时长不计入听歌排行（短歌按半首判定）。
+         * 避免连续点切歌曲把排行刷高。
+         */
+        private const val MIN_SCROBBLE_MS = 30_000L
+
+        /**
+         * 自然播完但真实播放不足该时长，视为播放器异常（缓存未完成即被判结束），
+         * 不计入听歌排行，防止“瞬间播完”死循环刷出成百上千次播放。
+         */
+        private const val INSTANT_PLAY_MS = 3_000L
+
         var instance: PlayerService? = null
+
+        /**
+         * 私人FM 队尾补歌回调：首页在视图创建时注册、销毁时清空。
+         * 服务播到 FM 队列末尾时调用它补拉新歌，而不是立刻回绕重播本批旧歌。
+         */
+        @JvmStatic
+        var fmNeedMore: (() -> Unit)? = null
+
+        /** FM 队尾补歌的最长等待时间，超时后回绕兜底，避免停在队尾无声 */
+        private const val FM_WAIT_TIMEOUT_MS = 10_000L
 
         /**
          * 监听器弱引用：页面在 onStop 注销是约定，但若因异常路径漏掉，
@@ -116,6 +140,10 @@ class PlayerService : Service() {
         @JvmStatic
         private var pendingCached = false
 
+        /** 待播放队列是否为私人FM */
+        @JvmStatic
+        private var pendingFm = false
+
         /** UI 统一入口：播放某列表的第 index 首（服务未起则先起再播） */
         fun play(ctx: Context, songs: List<Song>, index: Int) {
             val s = instance
@@ -123,6 +151,23 @@ class PlayerService : Service() {
                 s.setQueue(songs, index)
             } else {
                 pendingCached = false
+                pendingFm = false
+                pending = songs to index
+                ensureStarted(ctx)
+            }
+        }
+
+        /**
+         * 播放私人FM队列：FM 忽略单曲循环与随机，播到队尾时请求补歌而不是回绕。
+         * 其余行为与 [play] 一致。
+         */
+        fun playFm(ctx: Context, songs: List<Song>, index: Int) {
+            val s = instance
+            if (s != null) {
+                s.setQueue(songs, index, fm = true)
+            } else {
+                pendingCached = false
+                pendingFm = true
                 pending = songs to index
                 ensureStarted(ctx)
             }
@@ -179,11 +224,27 @@ class PlayerService : Service() {
     private var loadToken = 0
     private var lastNotifPlaying: Boolean? = null
 
-    /** 当前播放会话是否已上报听歌打卡，避免切歌与播完回调重复上报 */
+    /** 当前播放会话是否已计入听歌排行，避免切歌与播完回调重复计数 */
     private var scrobbled = false
+
+    /** 本段连续播放的起点（elapsedRealtime），暂停、切歌或结束时清零 */
+    private var playingSince = 0L
+
+    /** 当前歌曲累计真实播放毫秒数（不含暂停），用于判定是否构成一次有效收听 */
+    private var playedMs = 0L
 
     /** 当前队列来自“已缓存的歌”：优先播放任意音质等级的本地缓存文件 */
     private var preferCached = false
+
+    /** 当前队列是否私人FM：FM 忽略单曲循环/随机，队尾请求补歌而不是回绕 */
+    var fmQueue: Boolean = false
+        private set
+
+    /** 正在等待 FM 队尾补歌，避免重复请求或提前回绕 */
+    private var fmWaitingAppend = false
+
+    /** 补歌超时兜底：网络长时间无响应时回绕，避免停在队尾无声 */
+    private val fmWaitTimeout = Runnable { onFmNeedMoreFailed() }
 
     /**
      * 真实播放顺序（queue 下标）。顺序模式下即 0..n-1；
@@ -204,6 +265,13 @@ class PlayerService : Service() {
      * 任一首成功开播即清零。
      */
     private var consecutiveFailures = 0
+
+    /**
+     * 连续“瞬间播完”的计数与时间戳。播完后对已结束的流 seekTo(0) 在部分设备上无效，
+     * 会立刻再次触发 complete，形成秒级重启死循环（表现为暂停在 00:00、拖进度条无效）。
+     */
+    private var instantCompletionStreak = 0
+    private var lastCompletionAt = 0L
 
     // ---- 系统媒体会话（锁屏/通知栏/耳机按键统一控制；仅 API 21+，实例见 PlayerCompat21） ----
     private var session21: Any? = null
@@ -234,8 +302,9 @@ class PlayerService : Service() {
         registerMediaButtons()
         pending?.let {
             pending = null
-            setQueue(it.first, it.second, pendingCached)
+            setQueue(it.first, it.second, pendingCached, pendingFm)
             pendingCached = false
+            pendingFm = false
         }
         // 服务被小组件拉起时，立即把上次会话/空状态同步到小组件
         PlayerWidget.update(this)
@@ -321,18 +390,46 @@ class PlayerService : Service() {
 
     // ---------- 对外播放控制 ----------
 
-    fun setQueue(songs: List<Song>, startIndex: Int, cached: Boolean = false) {
+    fun setQueue(songs: List<Song>, startIndex: Int, cached: Boolean = false, fm: Boolean = false) {
         if (songs.isEmpty()) return
         // 新队列替换当前播放前，先结算上一首的播放记录
         scrobbleCurrent(completed = false)
         queue = songs
         preferCached = cached
+        fmQueue = fm
+        fmWaitingAppend = false
+        handler.removeCallbacks(fmWaitTimeout)
         consecutiveFailures = 0
         val i = startIndex.coerceIn(0, songs.size - 1)
         index = i
         rebuildOrder(i)
         saveSession()
         playCurrent()
+    }
+
+    /**
+     * 队列被外部在原地追加后调用（私人FM 临近队尾时补拉新歌）。
+     * queue 与外部列表是同一实例，size 已增长；这里把新增下标并入真实播放顺序，
+     * 否则顺序模式下 order 仍是旧快照，播到旧队尾会回绕到前几首，表现为“只在几首歌里循环”。
+     */
+    fun onQueueAppended(oldSize: Int) {
+        val newSize = queue.size
+        if (oldSize >= newSize) return
+        if (order.isEmpty()) rebuildOrder(index)
+        if (mode == MODE_SHUFFLE && !fmQueue) {
+            val existing = order.toHashSet()
+            val fresh = (oldSize until newSize).filterNot { existing.contains(it) }.shuffled()
+            order.addAll(fresh)
+        } else {
+            for (i in oldSize until newSize) order.add(i)
+        }
+        saveSession()
+        // 队尾等歌期间补到新歌：立即推进并起播，避免停在队尾无声
+        if (fmQueue && fmWaitingAppend) {
+            fmWaitingAppend = false
+            handler.removeCallbacks(fmWaitTimeout)
+            if (playing) advanceSequential()
+        }
     }
 
     fun togglePlay() {
@@ -352,6 +449,8 @@ class PlayerService : Service() {
         try {
             p.start()
             playing = true
+            // 恢复播放时重新开始累计有效收听时长（暂停期间不计）
+            if (playingSince == 0L) playingSince = SystemClock.elapsedRealtime()
             notifyState()
             startTicker()
         } catch (e: Exception) {
@@ -362,7 +461,12 @@ class PlayerService : Service() {
         val p = mp ?: return
         try {
             p.pause()
+            // 先把这段播放时长记入账，再置为暂停
+            accumulatePlayed()
             playing = false
+            // 等待 FM 补歌期间暂停：取消超时，恢复播放后由播完回调重新触发
+            fmWaitingAppend = false
+            handler.removeCallbacks(fmWaitTimeout)
             // 立即停止进度轮询；暂停后不再触碰 MediaPlayer
             handler.removeCallbacks(ticker)
             releaseWakeLock()
@@ -375,6 +479,8 @@ class PlayerService : Service() {
     /** 播放列表面板：直接跳到指定下标（顺序以当前真实播放顺序为准） */
     fun playAt(target: Int) {
         if (queue.isEmpty() || target !in queue.indices || target == index) return
+        fmWaitingAppend = false
+        handler.removeCallbacks(fmWaitTimeout)
         scrobbleCurrent(completed = false)
         val pos = order.indexOf(target)
         if (pos >= 0) {
@@ -390,7 +496,7 @@ class PlayerService : Service() {
     fun queueWindow(back: Int, ahead: Int): List<QueueEntry> {
         if (queue.isEmpty()) return emptyList()
         if (order.isEmpty()) rebuildOrder(index)
-        if (mode == MODE_SHUFFLE) ensureOrderAhead(ahead + 1)
+        if (mode == MODE_SHUFFLE && !fmQueue) ensureOrderAhead(ahead + 1)
         val out = ArrayList<QueueEntry>(back + ahead + 1)
         for (p in (orderPos - back)..(orderPos + ahead)) {
             val idx = order.getOrNull(p) ?: continue
@@ -406,7 +512,7 @@ class PlayerService : Service() {
             orderPos = 0
             return
         }
-        if (mode == MODE_SHUFFLE) {
+        if (mode == MODE_SHUFFLE && !fmQueue) {
             val rest = queue.indices.filter { it != startIndex }.shuffled()
             order.add(startIndex)
             order.addAll(rest)
@@ -418,7 +524,7 @@ class PlayerService : Service() {
 
     /** 随机模式：保证从当前位置往后至少还有 minAhead 首，用完时再追加一轮随机 */
     private fun ensureOrderAhead(minAhead: Int) {
-        if (mode != MODE_SHUFFLE || queue.isEmpty()) return
+        if (mode != MODE_SHUFFLE || fmQueue || queue.isEmpty()) return
         if (orderPos + minAhead < order.size) return
         val last = order.lastOrNull()
         val fresh = queue.indices.shuffled().toMutableList()
@@ -446,12 +552,21 @@ class PlayerService : Service() {
         if (queue.isEmpty()) return
         scrobbleCurrent(completed = false)
         if (order.isEmpty()) rebuildOrder(index)
-        if (mode == MODE_SHUFFLE) ensureOrderAhead(2)
+        if (mode == MODE_SHUFFLE && !fmQueue) ensureOrderAhead(2)
         if (orderPos + 1 < order.size) {
             orderPos++
             index = order[orderPos]
+        } else if (fmQueue && !fmWaitingAppend && fmNeedMore != null) {
+            // 私人FM 队尾：先请求补歌，避免快速切歌时回绕重播本批旧歌
+            fmWaitingAppend = true
+            handler.removeCallbacks(fmWaitTimeout)
+            handler.postDelayed(fmWaitTimeout, FM_WAIT_TIMEOUT_MS)
+            fmNeedMore?.invoke()
+            return
         } else {
             // 顺序/单曲循环模式：按队列顺序顺延
+            fmWaitingAppend = false
+            handler.removeCallbacks(fmWaitTimeout)
             index = (index + 1) % queue.size
             orderPos = order.indexOf(index).coerceAtLeast(0)
         }
@@ -459,8 +574,35 @@ class PlayerService : Service() {
         playCurrent()
     }
 
+    /** FM 补歌成功后推进到下一首（当前歌曲已在播完回调里结算，不重复上报） */
+    private fun advanceSequential() {
+        if (order.isEmpty()) rebuildOrder(index)
+        if (orderPos + 1 >= order.size) return
+        orderPos++
+        index = order[orderPos]
+        saveSession()
+        playCurrent()
+    }
+
+    /**
+     * 私人FM 补歌失败或超时：回绕兜底，避免停在队尾无声。
+     * 由首页在请求失败时调用，或由 [fmWaitTimeout] 超时触发。
+     */
+    fun onFmNeedMoreFailed() {
+        if (!fmQueue || !fmWaitingAppend) return
+        fmWaitingAppend = false
+        handler.removeCallbacks(fmWaitTimeout)
+        if (queue.isEmpty() || !playing) return
+        index = (index + 1) % queue.size
+        orderPos = order.indexOf(index).coerceAtLeast(0)
+        saveSession()
+        playCurrent()
+    }
+
     fun prev() {
         if (queue.isEmpty()) return
+        fmWaitingAppend = false
+        handler.removeCallbacks(fmWaitTimeout)
         scrobbleCurrent(completed = false)
         if (order.isEmpty()) rebuildOrder(index)
         if (orderPos > 0) {
@@ -498,6 +640,7 @@ class PlayerService : Service() {
                 .put("index", index)
                 .put("mode", mode)
                 .put("cached", preferCached)
+                .put("fm", fmQueue)
             Prefs.session = o.toString()
         } catch (_: Exception) {
         }
@@ -517,13 +660,15 @@ class PlayerService : Service() {
             val arr = o.optJSONArray("songs") ?: return false
             val songs = ArrayList<Song>(arr.length())
             for (i in 0 until arr.length()) {
-                arr.optJSONObject(i)?.let { songs.add(Parser.song(it)) }
+                arr.optJSONObject(i)?.let { songs.add(Parser.songSnapshot(it)) }
             }
             if (songs.isEmpty()) return false
             queue = songs
             mode = o.optInt("mode", mode).coerceIn(MODE_ORDER, MODE_SHUFFLE)
             Prefs.playMode = mode
             preferCached = o.optBoolean("cached", false)
+            fmQueue = o.optBoolean("fm", false)
+            fmWaitingAppend = false
             index = o.optInt("index", 0).coerceIn(0, songs.size - 1)
             rebuildOrder(index)
             true
@@ -574,6 +719,8 @@ class PlayerService : Service() {
         val song = currentSong ?: return
         val token = ++loadToken
         scrobbled = false
+        playedMs = 0L
+        playingSince = 0L
         playing = false
         duration = 0
         lastPosition = 0
@@ -584,6 +731,8 @@ class PlayerService : Service() {
             mp = null
             handler.post { try { old.release() } catch (_: Exception) {} }
         }
+        // 同步会话快照：进程被回收后小组件/恢复播放应拿到当前这首歌，而不是上次保存的旧歌
+        saveSession()
         for (l in listenerSnapshot()) l.onSongChanged(song)
         notifyState()
         sessionArt = null
@@ -602,6 +751,36 @@ class PlayerService : Service() {
 
         // 命中音频缓存：零流量直接本地播放，不再请求播放地址；
         // 缓存列表来的队列允许使用任意音质等级的本地文件（离线可播）
+        loadCurrentSource(song, token)
+    }
+
+    /**
+     * 单曲循环重开：不复用已播完的 MediaPlayer（对已结束的 HTTP 流 seekTo(0)
+     * 在部分设备上无效并会立刻再次 complete，形成秒级重启死循环），而是重建播放器从 0 开始。
+     * 此时歌曲通常已完整落盘，命中缓存直接本地播放；延迟一点避免与下载线程的落盘/重命名竞争。
+     */
+    private fun reloadCurrent() {
+        val song = currentSong ?: return
+        val token = ++loadToken
+        scrobbled = false
+        playedMs = 0L
+        playingSince = 0L
+        playing = false
+        duration = 0
+        lastPosition = 0
+        handler.removeCallbacks(ticker)
+        mp?.let { old ->
+            mp = null
+            handler.post { try { old.release() } catch (_: Exception) {} }
+        }
+        notifyState()
+        handler.postDelayed({
+            if (token == loadToken) loadCurrentSource(song, token)
+        }, 300)
+    }
+
+    /** 按“本地缓存优先，其次在线边下边播”的规则加载指定歌曲 */
+    private fun loadCurrentSource(song: Song, token: Int) {
         val local = if (preferCached) AudioCache.cachedAny(song.id) else AudioCache.cached(song.id)
         local?.let { file ->
             beginPlayback(file.absolutePath, song, token)
@@ -647,22 +826,40 @@ class PlayerService : Service() {
         }
     }
 
+    /** 把本段连续播放时长结算进 playedMs；暂停、切歌、退出时调用 */
+    private fun accumulatePlayed() {
+        if (playing && playingSince > 0L) {
+            val d = SystemClock.elapsedRealtime() - playingSince
+            if (d > 0) playedMs += d
+        }
+        playingSince = 0L
+    }
+
     /**
-     * 上报当前歌曲的播放记录（最近播放 + 听歌排行）。
-     * 切歌、退出服务时传 completed=false 使用当前播放位置；自然播完传 true 使用整首时长。
-     * 同一首歌只上报一次，失败由 ApiClient 静默处理。
+     * 结算当前歌曲的播放记录（听歌排行）。
+     * 切歌、退出服务传 completed=false；自然播完传 true。
+     *
+     * 只有真实收听到足够时长才计入排行：自然播完至少响过 [INSTANT_PLAY_MS]，
+     * 中途切歌至少听过 [MIN_SCROBBLE_MS]（短歌按半首）。同一首最多计一次。
      */
     private fun scrobbleCurrent(completed: Boolean) {
         if (!Prefs.loggedIn || scrobbled) return
         val song = currentSong ?: return
-        val seconds = if (completed) {
-            (if (duration > 0) duration else song.duration.toInt()) / 1000
+        accumulatePlayed()
+        val totalMs = (if (duration > 0) duration else song.duration.toInt()).toLong()
+        // 短歌按半首判定，普通歌曲至少真实播放 30 秒
+        val needMs = minOf(MIN_SCROBBLE_MS, totalMs / 2).coerceAtLeast(1_000L)
+        val valid = if (completed) {
+            // 瞬间播完属于播放器异常，不能算一次收听
+            playedMs >= minOf(INSTANT_PLAY_MS, needMs)
         } else {
-            position / 1000
+            playedMs >= needMs
         }
+        if (!valid) return
+        val seconds = if (completed) (totalMs / 1000).toInt() else (playedMs / 1000).toInt()
         if (seconds < 1) return
         scrobbled = true
-        Api.scrobble(song.id, seconds)
+        Api.finishPlay(song.id, seconds)
     }
 
     /**
@@ -691,40 +888,65 @@ class PlayerService : Service() {
             p.setOnPreparedListener {
                 if (token != loadToken) return@setOnPreparedListener
                 if (!requestAudioFocus()) {
-                    // 焦点被通话等占用，稍后用户可手动播放
+                    // 焦点被通话等占用，稍后用户可手动播放；先记录时长，保证进度条与播放按钮可用
+                    duration = it.duration
                     playing = false
                     notifyState()
                     return@setOnPreparedListener
                 }
                 it.start()
                 acquireWakeLock()
+                // 从这一刻开始计入有效收听时长
+                playedMs = 0L
+                playingSince = SystemClock.elapsedRealtime()
+                // 最近播放：真正起播时才上报，跳过的歌不会写进最近播放
+                Api.startPlay(song.id)
                 // 进入本地历史记录（最近 50 首不重复）
                 currentSong?.let { song -> HistoryStore.record(song) }
                 duration = it.duration
                 lastPosition = 0
                 playing = true
                 consecutiveFailures = 0
+                instantCompletionStreak = 0
                 notifyState()
                 startTicker()
                 updateNotif()
             }
             p.setOnCompletionListener {
                 if (token != loadToken) return@setOnCompletionListener
+                val now = SystemClock.elapsedRealtime()
+                instantCompletionStreak =
+                    if (now - lastCompletionAt < 1_500L) instantCompletionStreak + 1 else 0
+                lastCompletionAt = now
                 scrobbleCurrent(completed = true)
-                if (mode == MODE_LOOP_ONE) {
-                    // 单曲循环：本次已按整首时长上报，重新开始新一轮
-                    scrobbled = false
-                    lastPosition = 0
-                    try { p.seekTo(0); p.start() } catch (_: Exception) {}
+                if (instantCompletionStreak >= 2) {
+                    // 连续瞬间播完：播放器已无法正常重开，直接切歌兜底，避免死循环
+                    Log.w(TAG, "instant completion x$instantCompletionStreak, skip to next")
+                    instantCompletionStreak = 0
+                    next()
+                    return@setOnCompletionListener
+                }
+                if (mode == MODE_LOOP_ONE && !fmQueue) {
+                    // 单曲循环：本次已按整首时长上报，重新创建播放器从 0 播放
+                    reloadCurrent()
                 } else {
                     next()
                 }
             }
             p.setOnErrorListener { _, what, extra ->
                 if (token != loadToken) return@setOnErrorListener true
-                Toast.makeText(this, getString(R.string.play_error, what, extra), Toast.LENGTH_SHORT).show()
+                Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
                 playing = false
+                handler.removeCallbacks(ticker)
+                // 出错的播放器不可再用（play 按钮会一直无效），释放后交给统一失败处理跳下一首
+                if (mp === p) mp = null
+                handler.post { try { p.release() } catch (_: Exception) {} }
                 notifyState()
+                handler.post {
+                    if (token == loadToken) {
+                        failCurrent(song, token, getString(R.string.play_error, what, extra))
+                    }
+                }
                 true
             }
             p.setDataSource(path)

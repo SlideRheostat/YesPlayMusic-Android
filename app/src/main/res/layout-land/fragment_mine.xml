@@ -24,7 +24,7 @@
             <include layout="@layout/item_mine_hero_land" />
         </LinearLayout>
 
-        <!-- 分类切换条：四项等宽，指示条可跟手拖动；高度压缩使指示条贴近文字 -->
+        <!-- 分类切换条：五项等宽，指示条可跟手拖动；高度压缩使指示条贴近文字 -->
         <FrameLayout
             android:id="@+id/library_tabs"
             android:layout_width="match_parent"
@@ -78,6 +78,18 @@
                     android:focusable="true"
                     android:gravity="center"
                     android:text="@string/tab_artists"
+                    android:textAppearance="@style/TextAppearance.Material3.TitleSmall"
+                    android:textColor="?attr/colorOnSurfaceVariant" />
+
+                <TextView
+                    android:id="@+id/tab_item_history"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="@string/tab_history"
                     android:textAppearance="@style/TextAppearance.Material3.TitleSmall"
                     android:textColor="?attr/colorOnSurfaceVariant" />
 

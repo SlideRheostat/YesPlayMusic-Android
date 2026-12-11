@@ -123,4 +123,65 @@ class CoverPaletteTest {
         assertTrue(CoverPalette.whiteContrast(0xFF000000.toInt()) > 20f)
         assertTrue(CoverPalette.whiteContrast(0xFFFFFFFF.toInt()) < 1.1f)
     }
+
+    @Test
+    fun luminance_extremes() {
+        assertTrue(CoverPalette.luminance(0xFFFFFFFF.toInt()) > 0.99f)
+        assertTrue(CoverPalette.luminance(0xFF000000.toInt()) < 0.001f)
+        assertTrue(CoverPalette.contrastRatio(0xFFFFFFFF.toInt(), 0xFF000000.toInt()) > 20f)
+    }
+
+    @Test
+    fun foregroundContrast_liftsColorOnDarkSurface() {
+        val darkSurface = 0xFF141218.toInt()
+        // 深蓝在黑色背景上几乎不可读，需要提亮
+        val lifted = CoverPalette.ensureForegroundContrast(0xFF2233AA.toInt(), darkSurface)
+        assertTrue(CoverPalette.contrastRatio(lifted, darkSurface) >= 4.5f)
+        assertTrue(value(lifted) > value(0xFF2233AA.toInt()))
+        assertEquals(hue(0xFF2233AA.toInt()), hue(lifted), 2f)
+    }
+
+    @Test
+    fun foregroundContrast_darkensColorOnLightSurface() {
+        val lightSurface = 0xFFFEF7FF.toInt()
+        // 浅黄在白色背景上不可读，需要压暗
+        val darkened = CoverPalette.ensureForegroundContrast(0xFFFFF2A0.toInt(), lightSurface)
+        assertTrue(CoverPalette.contrastRatio(darkened, lightSurface) >= 4.5f)
+        assertTrue(value(darkened) < value(0xFFFFF2A0.toInt()))
+    }
+
+    @Test
+    fun foregroundContrast_keepsReadableColorUntouched() {
+        val lightSurface = 0xFFFEF7FF.toInt()
+        val readable = 0xFFB3261E.toInt()
+        assertEquals(readable, CoverPalette.ensureForegroundContrast(readable, lightSurface))
+    }
+
+    @Test
+    fun extractAccent_prefersVividMinorityOverDominantGray() {
+        // 85% 深灰背景 + 15% 鲜蓝：主色接口取灰，强调色接口应取蓝
+        val pixels = IntArray(1000)
+        for (i in pixels.indices) {
+            pixels[i] = if (i < 850) 0xFF3A3A3A.toInt() else 0xFF2B5BFF.toInt()
+        }
+        val dominant = CoverPalette.extract(pixels, 100, 10)
+        val accent = CoverPalette.extractAccent(pixels, 100, 10)
+        assertNotNull(dominant)
+        assertNotNull(accent)
+        assertTrue(sat(dominant!!) < 0.12f)
+        assertTrue(sat(accent!!) > 0.4f)
+        assertEquals(230f, hue(accent), 12f)
+    }
+
+    @Test
+    fun extractAccent_fallsBackToNeutralOnMonochromeCover() {
+        val accent = CoverPalette.extractAccent(solid(0xFF4A4A4A.toInt()), 32, 32)
+        assertNotNull(accent)
+        assertTrue(sat(accent!!) < 0.05f)
+    }
+
+    @Test
+    fun extractAccent_rejectsEmptyInput() {
+        assertNull(CoverPalette.extractAccent(IntArray(0), 0, 0))
+    }
 }

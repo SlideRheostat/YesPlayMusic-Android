@@ -44,6 +44,9 @@ import com.litemusic.player.PlayerService
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** 私人FM 两次请求之间的最小间隔：连续切歌时避免连发触发风控 */
+private const val FM_FETCH_GAP_MS = 5_000L
+
 /**
  * 首页。
  *
@@ -119,6 +122,8 @@ class HomeFragment : Fragment() {
     private var fmSongs: MutableList<Song> = mutableListOf()
     private var fmIndex = 0
     private var fmLoading = false
+    /** 上一次向服务端请求推荐的时间，用于节流（接口无分页，只能靠播放行为滚动推荐池） */
+    private var lastFmFetchAt = 0L
     private var header: HeaderVH? = null
 
     // 私人FM 卡片背景：从封面智能取色（按 URL 缓存，避免暂停/切页重复计算）
@@ -137,8 +142,8 @@ class HomeFragment : Fragment() {
             if (i >= 0) {
                 fmIndex = i
                 refreshFm()
-                // 临近队尾时追加推荐，避免播放列表只有几首时来回循环
-                if (i >= fmSongs.size - 2) appendFm()
+                // 每首起播后预取下一批：与官方一致，借播放上报（startplay）让服务端换一批
+                appendFm()
             }
         }
 
@@ -157,7 +162,15 @@ class HomeFragment : Fragment() {
         if (isLandscape) setupLandscape(view) else setupPortrait(view)
         PlayerService.addListener(playerListener)
         loadDaily()
-        if (Prefs.loggedIn) loadFm()
+        // 页面重建（转屏/切 Tab）时沿用服务里正在播放的 FM 队列，避免卡片与播放状态脱节
+        val svc = PlayerService.instance
+        if (svc != null && svc.fmQueue && svc.queue.isNotEmpty()) {
+            adoptFmQueue(svc)
+        } else if (Prefs.loggedIn) {
+            loadFm()
+        }
+        // FM 队尾补歌：服务播完一批时请求新歌，失败/超时由服务侧回绕兜底
+        PlayerService.fmNeedMore = { onFmQueueEnd() }
     }
 
     override fun onResume() {
@@ -171,6 +184,8 @@ class HomeFragment : Fragment() {
     }
 
     override fun onDestroyView() {        PlayerService.removeListener(playerListener)
+        // 转屏重建时旧视图先销毁、新视图随后注册，不能把新回调清掉
+        if (activity?.isChangingConfigurations != true) PlayerService.fmNeedMore = null
         appBarOffsetListener?.let { appBar?.removeOnOffsetChangedListener(it) }
         appBarOffsetListener = null
         fmColorAnimator?.cancel()
@@ -981,36 +996,78 @@ class HomeFragment : Fragment() {
 
     // ---------- 私人FM ----------
 
-    private fun loadFm(then: (() -> Unit)? = null) {
+    /** 拉取首批私人FM；[then] 参数表示是否真的拿到了新歌（没有新歌时不做任何播放动作） */
+    private fun loadFm(then: ((Boolean) -> Unit)? = null) {
         if (fmLoading) return
         fmLoading = true
-        Api.personalFm { r ->
+        fetchFmSongs { list ->
             fmLoading = false
-            if (!isAdded) return@personalFm
-            val list = r.getOrNull() ?: return@personalFm
-            if (list.isEmpty()) return@personalFm
+            if (!isAdded) return@fetchFmSongs
+            if (list.isEmpty()) {
+                then?.invoke(false)
+                return@fetchFmSongs
+            }
             fmSongs = list.toMutableList()
             fmIndex = 0
             refreshFm()
-            then?.invoke()
+            then?.invoke(true)
         }
     }
 
     /**
-     * 追加下一批私人FM：直接 addAll 到播放服务持有的同一列表实例，
-     * 正在播放的队列会自然延长，连续播放时不会只在首批几首歌之间循环。
+     * 拉取一批私人FM。
+     *
+     * radio/get 是无参数、无分页的有状态接口：每次只返回一小批（通常 3 首），
+     * 返回内容由服务端按本账号近期行为决定。所以这里一次只请求一批，
+     * 绝不为了凑够固定数量在没有任何播放行为时连发多次——那样服务端只会回同一批，
+     * 客户端只能越去重越少，最后回退到重复的旧歌。
+     *
+     * 当前不加任何本地去重，直接使用服务端返回的批次（观察服务端推荐池的滚动效果）。
+     */
+    private fun fetchFmSongs(cb: (List<Song>) -> Unit) {
+        lastFmFetchAt = System.currentTimeMillis()
+
+        fun step(attempt: Int) {
+            Api.personalFm { r ->
+                if (!isAdded) return@personalFm
+                if (r.isFailure && attempt < 1) {
+                    // 网络异常：1 秒后重试一次，避免瞬间连击触发风控
+                    val v = view
+                    if (v != null) v.postDelayed({ if (isAdded) step(attempt + 1) }, 1000L)
+                    else cb(emptyList())
+                    return@personalFm
+                }
+                cb(r.getOrNull().orEmpty())
+            }
+        }
+        step(0)
+    }
+
+    /**
+     * 预取下一批私人FM：每首歌起播后（服务端已收到 startplay）再请求一次，
+     * 与官方客户端"逐首预取"一致；请求带最小时隔，避免用户连续切歌时连发。
      */
     private fun appendFm() {
         if (fmLoading || !Prefs.loggedIn) return
+        if (System.currentTimeMillis() - lastFmFetchAt < FM_FETCH_GAP_MS) return
         fmLoading = true
-        Api.personalFm { r ->
+        fetchFmSongs { list ->
             fmLoading = false
-            if (!isAdded) return@personalFm
-            val list = r.getOrNull() ?: return@personalFm
-            if (list.isEmpty()) return@personalFm
-            val existing = fmSongs.mapTo(HashSet()) { it.id }
-            val fresh = list.filterNot { existing.contains(it.id) }
-            if (fresh.isNotEmpty()) fmSongs.addAll(fresh)
+            if (!isAdded) {
+                PlayerService.instance?.onFmNeedMoreFailed()
+                return@fetchFmSongs
+            }
+            if (list.isEmpty()) {
+                // 队尾等歌时若这次请求没拿到歌，服务需要回绕兜底，不能一直等
+                PlayerService.instance?.onFmNeedMoreFailed()
+                return@fetchFmSongs
+            }
+            val before = fmSongs.size
+            fmSongs.addAll(list)
+            // 播放服务持有的正是这个列表实例：通知它把新增下标并入播放顺序，
+            // 否则顺序模式仍按旧 order 播到队尾后回绕，听起来像只在几首歌里循环。
+            val svc = PlayerService.instance
+            if (svc != null && svc.queue === fmSongs) svc.onQueueAppended(before)
         }
     }
 
@@ -1037,12 +1094,52 @@ class HomeFragment : Fragment() {
             svc.togglePlay()
             return
         }
-        if (fmSongs.isEmpty()) loadFm { startFm() } else startFm()
+        if (fmSongs.isEmpty()) loadFm { ok -> if (ok) startFm() } else startFm()
     }
 
     private fun startFm() {
         if (fmSongs.isEmpty()) return
-        PlayerService.play(requireContext(), fmSongs, fmIndex.coerceIn(0, fmSongs.size - 1))
+        PlayerService.playFm(requireContext(), fmSongs, fmIndex.coerceIn(0, fmSongs.size - 1))
+    }
+
+    /** 沿用服务中正在播放的 FM 队列（页面重建后恢复卡片与播放状态） */
+    @Suppress("UNCHECKED_CAST")
+    private fun adoptFmQueue(svc: PlayerService) {
+        val q = svc.queue
+        fmSongs = if (q is MutableList<*>) {
+            q as MutableList<Song>
+        } else {
+            q.toMutableList()
+        }
+        fmIndex = svc.index.coerceIn(0, fmSongs.size - 1)
+        refreshFm()
+    }
+
+    /**
+     * FM 队尾补歌：成功时把新歌追加到服务正在播放的同一列表实例，服务随后自动续播；
+     * 失败、未登录或队列已切换时通知服务回绕兜底，避免停在队尾无声。
+     */
+    private fun onFmQueueEnd() {
+        val svc = PlayerService.instance
+        if (svc == null || !svc.fmQueue || svc.queue !== fmSongs || !Prefs.loggedIn) {
+            PlayerService.instance?.onFmNeedMoreFailed()
+            return
+        }
+        // 已有请求在途：它完成后会走 onQueueAppended 继续播放
+        if (fmLoading) return
+        fmLoading = true
+        fetchFmSongs { list ->
+            fmLoading = false
+            if (!isAdded || list.isEmpty()) {
+                PlayerService.instance?.onFmNeedMoreFailed()
+                return@fetchFmSongs
+            }
+            val before = fmSongs.size
+            fmSongs.addAll(list)
+            val s = PlayerService.instance
+            if (s != null && s.queue === fmSongs) s.onQueueAppended(before)
+            else s?.onFmNeedMoreFailed()
+        }
     }
 
     private fun nextFm(dislike: Boolean) {
@@ -1051,16 +1148,19 @@ class HomeFragment : Fragment() {
             return
         }
         if (fmSongs.isEmpty()) {
-            loadFm { nextFm(dislike) }
+            loadFm { ok -> if (ok) nextFm(dislike) }
             return
         }
         if (dislike) {
+            val cur = fmSongs.getOrNull(fmIndex.coerceIn(0, fmSongs.size - 1))
             val rest = fmSongs.toMutableList()
             rest.removeAt(fmIndex.coerceIn(0, rest.size - 1))
             fmSongs = rest
+            // 上报垃圾桶：服务端据此减少同类推荐；只本地删歌的话下一批还会推同样的歌
+            cur?.let { Api.fmTrash(it) }
             if (fmSongs.isEmpty()) {
                 fmIndex = 0
-                loadFm { startFm() }
+                loadFm { ok -> if (ok) startFm() }
                 return
             }
             if (fmIndex > fmSongs.size - 1) fmIndex = 0
@@ -1068,7 +1168,7 @@ class HomeFragment : Fragment() {
             return
         }
         if (fmIndex + 1 >= fmSongs.size) {
-            loadFm { startFm() }
+            loadFm { ok -> if (ok) startFm() }
         } else {
             fmIndex++
             startFm()

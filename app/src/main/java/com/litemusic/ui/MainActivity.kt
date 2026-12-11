@@ -167,10 +167,16 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         if (Prefs.loggedIn) {
-            // 先拉账号信息（自愈老版本遗留的 userId 缺失），完成后再刷新红心列表
-            com.litemusic.Api.account {
+            // 启动时校验登录态是否真实有效：远程退登/会话失效则回到未登录状态
+            com.litemusic.Api.verifyLogin { valid ->
+                if (!valid) {
+                    Prefs.clearLogin()
+                    LikedStore.clear()
+                    if (!isFinishing && !isDestroyed) recreate()
+                    return@verifyLogin
+                }
+                // 有效：刷新红心列表，并把云端听歌排行合并进本地历史
                 LikedStore.refresh()
-                // 云端听歌排行合并进本地历史，实现多端历史同步
                 com.litemusic.Api.playRecord(1) { r ->
                     r.getOrNull()?.let { list ->
                         com.litemusic.HistoryStore.mergeCloud(list.map { it.song })

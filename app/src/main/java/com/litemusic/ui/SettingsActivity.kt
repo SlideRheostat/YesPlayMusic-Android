@@ -200,7 +200,7 @@ class SettingsActivity : AppCompatActivity() {
                     Toast.makeText(this, R.string.clear_cache_empty, Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
-                MaterialAlertDialogBuilder(this)
+                val dialog = MaterialAlertDialogBuilder(this)
                     .setTitle(R.string.clear_cache)
                     .setMessage(R.string.clear_cache_confirm)
                     .setPositiveButton(android.R.string.ok) { _, _ ->
@@ -214,6 +214,8 @@ class SettingsActivity : AppCompatActivity() {
                     }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
+                // 对话框是独立窗口，不会经过页面着色，需单独注入自定义主题色
+                ThemeAccent.applyDialog(dialog, this)
             }
         }.start()
     }

@@ -30,6 +30,7 @@
     <string name="tab_playlists">歌单</string>
     <string name="tab_albums">专辑</string>
     <string name="tab_artists">艺人</string>
+    <string name="tab_history">历史</string>
     <string name="listen_ranking">排行</string>
     <string name="rank_week">最近一周</string>
     <string name="rank_all">所有时间</string>
@@ -130,8 +131,10 @@
     <string name="update_download_started">已开始下载新版本</string>
     <string name="update_download_failed">下载失败，请前往 GitHub 查看</string>
     <string name="update_check_failed">检查更新失败，请前往 GitHub 查看</string>
-    <string name="open_github_original">原项目 YesPlayMusic（作者 qier222）</string>
+    <string name="open_github_original">参考项目：YesPlayMusic（作者 qier222）</string>
     <string name="open_github_mine">本项目 GitHub 仓库</string>
+    <string name="gesture_guide_title">手势教学</string>
+    <string name="gesture_guide_body">单击歌曲：播放该歌曲\n双击歌曲的歌手区域：查看歌手主页；双击右侧专辑列（横屏）：查看专辑\n长按歌曲（我喜欢的音乐 / 自建歌单 / 缓存页）：删除或取消收藏，进度条走满生效\n长按自建歌单：删除歌单，进度条走满生效\n长按歌手页的热门歌曲：进入歌手主页\n长按搜索历史标签：删除该条历史\n竖屏播放页单击封面：切换歌词与封面\n长按播放页封面：下载封面\n竖屏播放页封面左右滑动：上一首 / 下一首（封面跟手移动）\n拖动底部导航指示器：切换页面</string>
     <string name="delete_playlist">删除歌单</string>
     <string name="delete_playlist_confirm">确定删除歌单「%1$s」？该操作不可恢复。</string>
     <string name="delete_song_confirm">从歌单中移除「%1$s」？</string>

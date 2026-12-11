@@ -22,6 +22,8 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.Interpolator
+import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.animation.PathInterpolatorCompat
@@ -39,6 +41,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.litemusic.Api
+import com.litemusic.CoverPalette
 import com.litemusic.ImageLoader
 import com.litemusic.LyricLine
 import com.litemusic.Prefs
@@ -67,9 +70,26 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         private const val LYRIC_TRANS_INACTIVE = LYRIC_MAIN_INACTIVE
         private const val LYRIC_TRANS_ACTIVE = LYRIC_MAIN_ACTIVE
 
-        /** 横屏切歌：新封面起始旋转角度与缩放（缩放配合角度，保证旋转全程不越出可视范围） */
-        private const val LAND_ROTATE_START = 12f
-        private const val LAND_SCALE_START = 0.71f
+        // ---- 横屏封面“卡片堆叠”切换（参考 YesPlayMusic 3.x _deckSwitcher） ----
+        /** 抽走/飞回时相对封面宽度的水平位移 */
+        private const val DECK_AWAY_X = 0.35f
+        /** 抽走/飞回时相对封面宽度的垂直位移 */
+        private const val DECK_AWAY_Y = 0.70f
+        /** 抽走/飞回时额外旋转的角度（度） */
+        private const val DECK_AWAY_TURN = 14f
+        /** 新封面从下方出现时的起始缩放 */
+        private const val DECK_UNDER_SCALE = 0.88f
+        /** 下一首：新封面入场总时长（毫秒） */
+        private const val DECK_NEXT_MS = 680L
+        /** 下一首：旧封面离场占用的时间比例（400 / 760） */
+        private const val DECK_NEXT_OUT_RATIO = 400f / 760f
+        /** 上一首：总时长（毫秒） */
+        private const val DECK_PREV_MS = 540L
+        /** 上一首：新封面飞回落位占用的时间比例（520 / 600） */
+        private const val DECK_PREV_IN_RATIO = 520f / 600f
+
+        /** 封面取色作为前景色时与页面背景的最低对比度（WCAG AA 正文标准 4.5:1） */
+        private const val COVER_ACCENT_CONTRAST = 4.5f
     }
 
     private lateinit var cover: ImageView
@@ -86,7 +106,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private lateinit var btnLike: ImageButton
     private lateinit var btnAdd: ImageButton
     private lateinit var btnQueue: ImageButton
-    private lateinit var btnTrans: TextView
+    private lateinit var btnTrans: View
     private lateinit var playerBottom: View
     private lateinit var songInfo: ViewGroup
     private lateinit var artistScroll: ViewGroup
@@ -98,6 +118,10 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private var coverSwapAnimator: ValueAnimator? = null
     private var coverSwapToken = 0
     private var pendingCoverDir = 0
+    /** 横屏卡片堆叠：新封面弹起时带轻微回弹 */
+    private val deckOvershoot = OvershootInterpolator(0.12f)
+    /** 竖屏跟手拖动切歌时封面的横向位移，用于切歌动画从此处继续滑出 */
+    private var coverDragOffsetX = 0f
 
     private var lyrics: List<LyricLine> = emptyList()
     private val lyricRows = ArrayList<LinearLayout>()
@@ -120,6 +144,10 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
     private var accentColor = 0
     private var lyricMainColor = 0
 
+    /** 封面取色：进度条与当前歌词行使用，取不到封面或解析失败时回落主题色 */
+    private var coverAccentColor = 0
+    private var coverAccentToken = 0
+
     /** 从小组件进入时服务可能已被回收：等待服务拉起的重试次数 */
     private var waitingRestore = 0
 
@@ -129,6 +157,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
 
         accentColor = ThemeAccent.primary(this)
         lyricMainColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
+        coverAccentColor = accentColor
 
         cover = findViewById(R.id.cover)
         lyricScroll = findViewById(R.id.lyric_scroll)
@@ -178,7 +207,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         btnPlay.setOnClickListener { PlayerService.instance?.togglePlay() }
         findViewById<ImageButton>(R.id.btn_prev).setOnClickListener { requestSongStep(-1) }
         findViewById<ImageButton>(R.id.btn_next).setOnClickListener { requestSongStep(1) }
-        // 竖屏：在封面上左滑下一首、右滑上一首；轻点切换歌词；长按下载封面
+        // 竖屏：在封面上左滑下一首、右滑上一首，滑动过程封面跟手位移；轻点切换歌词；长按下载封面
         // 自行消费触摸事件，否则 View 自带的长按判定会与手势冲突（误弹下载封面）
         val coverTouchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val coverLongPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
@@ -187,6 +216,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         var downAt = 0L
         var moved = false
         var longFired = false
+        var swapping = false
         val longPressAction = Runnable {
             longFired = true
             promptDownloadCover()
@@ -194,41 +224,71 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         cover.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.x
-                    downY = e.y
+                    // 用屏幕坐标记录起点：封面平移后 e.x 会随自身位移反向变化，
+                    // 若用它计算位移会形成反馈回路，表现为拖动过程中左右抖动。
+                    downX = e.rawX
+                    downY = e.rawY
                     downAt = SystemClock.uptimeMillis()
                     moved = false
                     longFired = false
+                    // 切歌动画进行中不响应拖动，避免与动画同时写 translationX 造成抖动
+                    swapping = coverSwapAnimator != null
+                    // 上一次回弹/切歌动画可能仍有残余位移，清掉以免本次拖动从偏移处开始
+                    v.animate().cancel()
+                    if (!swapping) cover.translationX = 0f
                     v.removeCallbacks(longPressAction)
                     v.postDelayed(longPressAction, coverLongPressTimeout)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!moved && (kotlin.math.abs(e.x - downX) > coverTouchSlop ||
-                            kotlin.math.abs(e.y - downY) > coverTouchSlop)
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!moved && (kotlin.math.abs(dx) > coverTouchSlop ||
+                            kotlin.math.abs(dy) > coverTouchSlop)
                     ) {
                         moved = true
                         v.removeCallbacks(longPressAction)
+                    }
+                    // 跟手：横滑时封面按手指位移实时平移，用户滑多少走多少
+                    if (!swapping && moved && !longFired && !isLand &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy)
+                    ) {
+                        val limit = if (cover.width > 0) cover.width.toFloat() else Float.MAX_VALUE
+                        cover.translationX = dx.coerceIn(-limit, limit)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     v.removeCallbacks(longPressAction)
-                    val dx = e.x - downX
-                    val dy = e.y - downY
-                    if (!longFired && !isLand && kotlin.math.abs(dx) > dp(48) &&
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    val horizontalSwitch = !swapping && !longFired && !isLand &&
+                        kotlin.math.abs(dx) > dp(48) &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
-                    ) {
+                    if (horizontalSwitch) {
+                        // 保留当前位移，切歌后由 startCoverSwap 从这里继续滑出
                         requestSongStep(if (dx < 0) 1 else -1)
-                    } else if (!longFired && !moved &&
-                        SystemClock.uptimeMillis() - downAt < coverLongPressTimeout
-                    ) {
-                        v.performClick()
+                    } else {
+                        // 未达到切歌阈值：回弹归位
+                        if (!swapping && cover.translationX != 0f) {
+                            v.animate().cancel()
+                            v.animate().translationX(0f).setDuration(160)
+                                .setInterpolator(emphasizedDecelerate()).start()
+                        }
+                        if (!longFired && !moved &&
+                            SystemClock.uptimeMillis() - downAt < coverLongPressTimeout
+                        ) {
+                            v.performClick()
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     v.removeCallbacks(longPressAction)
+                    if (!swapping && cover.translationX != 0f) {
+                        v.animate().translationX(0f).setDuration(160)
+                            .setInterpolator(emphasizedDecelerate()).start()
+                    }
                     true
                 }
                 else -> true
@@ -407,6 +467,76 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             songId = song.id
             loadLyric(song.id)
         }
+        updateCoverAccent(song)
+    }
+
+    // ---------- 封面取色（进度条 / 当前歌词行） ----------
+
+    /**
+     * 用当前歌曲封面的主色替代主题色：
+     * 进度条与正在播放的歌词行改用封面色，并按当前背景明暗做提亮/压暗保证可读性。
+     */
+    private fun updateCoverAccent(song: Song) {
+        val token = ++coverAccentToken
+        val url = song.cover
+        if (url.isNullOrEmpty()) {
+            applyCoverAccent(null)
+            return
+        }
+        // 与封面显示共用 600px 缓存，通常直接命中内存缓存，不产生额外请求
+        ImageLoader.bitmap(url, 600) { bmp ->
+            if (token != coverAccentToken) return@bitmap
+            if (isFinishing || isDestroyed) return@bitmap
+            // 服务实例可能在重建中短暂为 null，此时不要丢弃取色结果，只在明确换了歌时丢弃
+            PlayerService.instance?.currentSong?.let { if (it.id != song.id) return@bitmap }
+            if (bmp == null) {
+                applyCoverAccent(null)
+                return@bitmap
+            }
+            // 取色需要遍历像素，放到后台线程，避免切歌时阻塞主线程
+            Thread({
+                val color = extractCoverColor(bmp)
+                runOnUiThread {
+                    if (token != coverAccentToken || isFinishing || isDestroyed) return@runOnUiThread
+                    applyCoverAccent(color)
+                }
+            }, "CoverAccent").start()
+        }
+    }
+
+    /** 封面降采样后取主色（每 4 像素取一点，避免整图遍历拖慢切歌） */
+    private fun extractCoverColor(bmp: Bitmap): Int? {
+        val step = 4
+        val w = (bmp.width + step - 1) / step
+        val h = (bmp.height + step - 1) / step
+        if (w <= 0 || h <= 0) return null
+        val pixels = IntArray(w * h)
+        var i = 0
+        var y = 0
+        while (y < bmp.height) {
+            var x = 0
+            while (x < bmp.width) {
+                pixels[i++] = bmp.getPixel(x, y)
+                x += step
+            }
+            y += step
+        }
+        return CoverPalette.extractAccent(pixels, w, h)
+    }
+
+    private fun applyCoverAccent(raw: Int?) {
+        val surface = themeColor(com.google.android.material.R.attr.colorSurface)
+        coverAccentColor = if (raw == null) {
+            accentColor
+        } else {
+            CoverPalette.ensureForegroundContrast(raw, surface, COVER_ACCENT_CONTRAST)
+        }
+        seek.setTag(R.id.tag_custom_indicator, coverAccentColor)
+        seek.setIndicatorColor(coverAccentColor)
+        // 歌词可能已构建并高亮，直接同步当前行的颜色（不重播动画）
+        val row = lyricRows.getOrNull(currentLyricIndex) ?: return
+        (row.getChildAt(0) as? TextView)?.setTextColor(coverAccentColor)
+        (row.getChildAt(1) as? TextView)?.setTextColor(coverAccentColor)
     }
 
     /**
@@ -415,15 +545,24 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
      */
     private fun loadCoverAnimated(song: Song, direction: Int) {
         if (lyricTransition?.isRunning == true) {
+            coverDragOffsetX = 0f
+            cover.translationX = 0f
             ImageLoader.load(cover, song.cover, 600)
             return
         }
+        // 记下跟手拖动到的位置：cancelCoverSwap 会重置位移，这里在同一帧内恢复，
+        // 保证切歌动画从手指松开处继续，而不是瞬间跳回原位。
+        val dragX = cover.translationX
         cancelCoverSwap()
+        coverDragOffsetX = dragX
+        cover.translationX = dragX
         val token = ++coverSwapToken
         ImageLoader.bitmap(song.cover, 600) { bmp ->
             if (token != coverSwapToken) return@bitmap
             if (PlayerService.instance?.currentSong?.id != song.id) return@bitmap
             if (bmp == null || cover.width <= 0) {
+                coverDragOffsetX = 0f
+                cover.translationX = 0f
                 ImageLoader.load(cover, song.cover, 600)
                 return@bitmap
             }
@@ -435,13 +574,16 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         val w = cover.width.toFloat()
         val h = cover.height.toFloat()
         if (w <= 0f || h <= 0f) {
+            coverDragOffsetX = 0f
             cover.setImageBitmap(bmp)
             return
         }
         coverContainer.visibility = View.VISIBLE
         cover.visibility = View.VISIBLE
+        // 竖屏跟手切歌：封面可能已被拖到某个偏移，动画从这里继续滑出，避免瞬间跳回 0
+        val startX = coverDragOffsetX
+        coverDragOffsetX = 0f
         cover.alpha = 1f
-        cover.translationX = 0f
         cover.translationY = 0f
         cover.rotation = 0f
         cover.scaleX = 1f
@@ -456,40 +598,57 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         coverIncoming.scaleY = 1f
 
         if (isLand) {
-            // 横屏：以原封面右侧一点为圆心，新封面从上方转入，旧封面小幅下转并淡出
-            // 起始角度配合略微缩小，保证旋转全程封面完整可见、不会被窗口或控制区裁掉
-            val pivotX = w + dp(6)
-            val pivotY = h / 2f
-            cover.pivotX = pivotX
-            cover.pivotY = pivotY
-            coverIncoming.pivotX = pivotX
-            coverIncoming.pivotY = pivotY
-            coverIncoming.rotation = direction * LAND_ROTATE_START
-            coverIncoming.scaleX = LAND_SCALE_START
-            coverIncoming.scaleY = LAND_SCALE_START
-            // 新封面盖在旧封面上方，旧封面在后方淡出
-            coverIncoming.bringToFront()
+            // 参考 YesPlayMusic 3.x 的卡片堆叠切换：
+            // 下一首——旧封面从堆顶被抽向右下并淡出，新封面延迟出现后从下方弹起；
+            // 上一首——新封面从右下飞回并压在最上层，旧封面下沉淡出。
+            // 两封面均以中心为旋转 / 缩放轴。
+            cover.translationX = 0f
+            cover.pivotX = w / 2f
+            cover.pivotY = h / 2f
+            coverIncoming.pivotX = w / 2f
+            coverIncoming.pivotY = h / 2f
+            if (direction > 0) {
+                // 旧封面在上层，新封面藏在下方
+                cover.bringToFront()
+                coverIncoming.alpha = 0f
+                coverIncoming.translationX = 0f
+                coverIncoming.translationY = 0f
+                coverIncoming.rotation = 0f
+                coverIncoming.scaleX = DECK_UNDER_SCALE
+                coverIncoming.scaleY = DECK_UNDER_SCALE
+            } else {
+                // 新封面从右下飞回，位于最上层
+                coverIncoming.bringToFront()
+                coverIncoming.alpha = 0f
+                coverIncoming.translationX = w * DECK_AWAY_X
+                coverIncoming.translationY = w * DECK_AWAY_Y
+                coverIncoming.rotation = DECK_AWAY_TURN
+                coverIncoming.scaleX = 1f
+                coverIncoming.scaleY = 1f
+            }
         } else {
             // 竖屏：新封面从屏幕右侧滑入，旧封面同向左滑直至完全移出屏幕；旧封面保持在上层
+            cover.translationX = startX
             coverIncoming.translationX = direction * w
             cover.bringToFront()
         }
 
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 420
-            interpolator = emphasizedDecelerate()
+            duration = when {
+                isLand && direction > 0 -> DECK_NEXT_MS
+                isLand -> DECK_PREV_MS
+                else -> 420L
+            }
+            // 横屏按各自时间轴驱动新旧封面（曲线在计算中应用）；竖屏保持原缓动
+            interpolator = if (isLand) LinearInterpolator() else emphasizedDecelerate()
             addUpdateListener {
                 val p = it.animatedValue as Float
                 if (isLand) {
-                    coverIncoming.rotation = direction * LAND_ROTATE_START * (1f - p)
-                    val s = LAND_SCALE_START + (1f - LAND_SCALE_START) * p
-                    coverIncoming.scaleX = s
-                    coverIncoming.scaleY = s
-                    cover.rotation = -direction * 4f * p
-                    cover.alpha = (1f - p / 0.55f).coerceAtLeast(0f)
+                    if (direction > 0) applyDeckNext(w, p) else applyDeckPrev(w, p)
                 } else {
-                    // 旧封面多滑出一段（子视图左右留白），避免动画结束瞬间残留在屏幕边缘
-                    cover.translationX = -direction * (w + dp(20)) * p
+                    // 旧封面从拖动偏移继续滑出（子视图左右留白），避免动画起始瞬间跳位
+                    val target = -direction * (w + dp(20))
+                    cover.translationX = startX + (target - startX) * p
                     coverIncoming.translationX = direction * w * (1f - p)
                 }
             }
@@ -508,10 +667,75 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         anim.start()
     }
 
+    /**
+     * 下一首：旧封面被抽向右下、逐渐倾斜并淡出（400ms）；
+     * 新封面延迟到 40% 后从下方以 0.88 弹性放大到原尺寸并淡入（760ms）。
+     * 旧封面始终在上层，两封面只在末段短暂重叠。
+     */
+    private fun applyDeckNext(w: Float, p: Float) {
+        val awayX = w * DECK_AWAY_X
+        val awayY = w * DECK_AWAY_Y
+        // 旧封面（离场）：按自身 400ms 时间轴推进
+        val outP = (p / DECK_NEXT_OUT_RATIO).coerceIn(0f, 1f)
+        cover.alpha = 1f - ((outP - 0.3f) / 0.6f).coerceIn(0f, 1f)
+        cover.translationX = awayX * outP
+        cover.translationY = awayY * outP
+        cover.rotation = DECK_AWAY_TURN * outP
+        cover.scaleX = 1f
+        cover.scaleY = 1f
+        // 新封面（入场）：延迟出现，从下方弹起
+        val inW = ((p - 0.4f) / 0.6f).coerceIn(0f, 1f)
+        val spring = deckOvershoot.getInterpolation(inW)
+        val s = DECK_UNDER_SCALE + (1f - DECK_UNDER_SCALE) * spring
+        coverIncoming.scaleX = s
+        coverIncoming.scaleY = s
+        coverIncoming.alpha = easeOutCubic((inW / 0.35f).coerceIn(0f, 1f))
+        coverIncoming.rotation = 0f
+        coverIncoming.translationX = 0f
+        coverIncoming.translationY = 0f
+    }
+
+    /**
+     * 上一首：新封面从右下飞回堆顶并快速淡入（520/600）；
+     * 旧封面下沉到 0.88 并淡出（10% 后开始，60% 前消失）。
+     */
+    private fun applyDeckPrev(w: Float, p: Float) {
+        val awayX = w * DECK_AWAY_X
+        val awayY = w * DECK_AWAY_Y
+        // 旧封面（下沉）
+        val outW = easeInCubic(((p - 0.1f) / 0.5f).coerceIn(0f, 1f))
+        cover.scaleX = 1f - (1f - DECK_UNDER_SCALE) * outW
+        cover.scaleY = 1f - (1f - DECK_UNDER_SCALE) * outW
+        cover.alpha = 1f - outW
+        cover.rotation = 0f
+        cover.translationX = 0f
+        cover.translationY = 0f
+        // 新封面（飞回）：从右下弹回原位
+        val f = (p / DECK_PREV_IN_RATIO).coerceIn(0f, 1f)
+        val t = easeOutCubic(f)
+        coverIncoming.translationX = awayX * (1f - t)
+        coverIncoming.translationY = awayY * (1f - t)
+        coverIncoming.rotation = DECK_AWAY_TURN * (1f - t)
+        coverIncoming.scaleX = 1f
+        coverIncoming.scaleY = 1f
+        coverIncoming.alpha = easeOutCubic((f / 0.25f).coerceIn(0f, 1f))
+    }
+
+    private fun easeOutCubic(x: Float): Float {
+        val t = 1f - x.coerceIn(0f, 1f)
+        return 1f - t * t * t
+    }
+
+    private fun easeInCubic(x: Float): Float {
+        val t = x.coerceIn(0f, 1f)
+        return t * t * t
+    }
+
     private fun cancelCoverSwap() {
         coverSwapToken++
         coverSwapAnimator?.cancel()
         coverSwapAnimator = null
+        coverDragOffsetX = 0f
         coverIncoming.visibility = View.GONE
         coverIncoming.setImageDrawable(null)
         resetCoverTransform()
@@ -1449,9 +1673,7 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         val transAlphaFrom = trans?.alpha ?: 0f
         val transAlphaTo = if (active) LYRIC_TRANS_ACTIVE else LYRIC_TRANS_INACTIVE
         val mainFrom = main.currentTextColor
-        val mainTo = if (active) accentColor else lyricMainColor
         val transFrom = trans?.currentTextColor ?: 0
-        val transTo = if (active) accentColor else lyricMainColor
         val evaluator = ArgbEvaluator()
 
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -1464,9 +1686,12 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
                 row.scaleY = scale
                 main.alpha = mainAlphaFrom + (mainAlphaTo - mainAlphaFrom) * f
                 trans?.alpha = transAlphaFrom + (transAlphaTo - transAlphaFrom) * f
-                main.setTextColor(evaluator.evaluate(f, mainFrom, mainTo) as Int)
+                // 目标色每帧重新读取：封面取色可能在动画过程中才到达（如重启后第一句歌词），
+                // 若沿用动画开始时的旧主题色，本行会一直停留在主题色上
+                val target = if (active) coverAccentColor else lyricMainColor
+                main.setTextColor(evaluator.evaluate(f, mainFrom, target) as Int)
                 if (trans != null) {
-                    trans.setTextColor(evaluator.evaluate(f, transFrom, transTo) as Int)
+                    trans.setTextColor(evaluator.evaluate(f, transFrom, target) as Int)
                 }
             }
         }

@@ -2,15 +2,18 @@ package com.litemusic.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.view.View
 import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.ImageViewCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.litemusic.Api
@@ -117,6 +120,9 @@ class PlaylistActivity : AppCompatActivity() {
                 r.getOrNull()?.let { (album, list) ->
                     detail = album
                     updateSubBtn()
+                    // 专辑详情接口不一定返回收藏态：再用收藏专辑列表校正一次，
+                    // 避免已收藏专辑显示为未收藏、首次点击反而“收藏”导致要点两次
+                    syncAlbumSubState(album.id)
                     titleView.text = album.name.ifEmpty { name }
                     subtitleView.text = listOfNotNull(
                         album.subtitle?.takeIf { it.isNotEmpty() },
@@ -155,6 +161,30 @@ class PlaylistActivity : AppCompatActivity() {
         btnSub.visibility = View.VISIBLE
         val sub = detail?.subscribed == true
         btnSub.setImageResource(if (sub) R.drawable.ic_heart_filled else R.drawable.ic_heart)
+        // 与歌曲列表的红心保持一致：已收藏实心、未收藏空心，统一用 onSurfaceVariant，
+        // 深浅色模式都能自动反色保证可读（此前专辑页用白色实心，浅色模式不可见）。
+        val tint = MaterialColors.getColor(
+            btnSub, com.google.android.material.R.attr.colorOnSurfaceVariant
+        )
+        ImageViewCompat.setImageTintList(btnSub, ColorStateList.valueOf(tint))
+    }
+
+    /** 用“收藏的专辑”列表校正当前专辑的收藏态（专辑详情接口未可靠返回该字段） */
+    private fun syncAlbumSubState(id: Long) {
+        if (!Prefs.loggedIn) return
+        // 校正完成前不接受点击，避免拿到错误初始态时第一次点击变成“收藏”
+        subBusy = true
+        Api.albumSublist { r ->
+            subBusy = false
+            if (isFinishing || isDestroyed) return@albumSublist
+            val list = r.getOrNull() ?: return@albumSublist
+            val sub = list.any { it.id == id }
+            val d = detail
+            if (d != null && d.id == id && d.subscribed != sub) {
+                d.subscribed = sub
+                updateSubBtn()
+            }
+        }
     }
 
     private fun toggleSub() {
