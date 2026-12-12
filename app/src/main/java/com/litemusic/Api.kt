@@ -18,12 +18,6 @@ object Api {
         }
     }
 
-    /** 歌单广场（官方 top_playlist，eapi 真分页）：下拉刷新靠它按 offset 取"下一页"新内容。
-     *  回传 (本页列表, 是否还有更多) */
-    fun playlistSquare(limit: Int, offset: Int, cb: (Result<Pair<List<Playlist>, Boolean>>) -> Unit) {
-        playlistByCat("全部", limit, offset, cb)
-    }
-
     /** 歌单广场按分类取（cat：全部 / 官方 / 欧美 / 流行 / 摇滚 / 电子 / 说唱 / ACG …） */
     fun playlistByCat(
         cat: String,
@@ -907,6 +901,48 @@ object Api {
                 cb(Result.success(code))
             }
         }
+    }
+
+    /** 扫码授权 type：1=扫码上报 2=确认登录 3=取消 */
+    const val QR_TYPE_SCAN = 1
+    const val QR_TYPE_AGREE = 2
+    const val QR_TYPE_REJECT = 3
+
+    /**
+     * 扫码授权的单步请求（eapi `login/qrcode/server/login`，对照官方 9.6.43 `NeteaseMusicApiImpl.k3`）。
+     *
+     * 官方的授权是分两步的，只调第一步会让对方一直停在「请在手机上确认」：
+     * - [QR_TYPE_SCAN]：扫码上报。把对方二维码标记为「已扫码」，响应带回对方平台名（platform），
+     *   用于在本机显示「XX 设备正在登录」的确认弹窗；
+     * - [QR_TYPE_AGREE]：用户点「确认登录」，才真正把登录态授权给对方，对方轮询到 803 完成登录；
+     * - [QR_TYPE_REJECT]：用户点「取消」，拒绝本次授权。
+     *
+     * 必传参数 key / type / userid（缺任一服务器返回 400），checkToken、clientTraceId 为官方附带的字段。
+     * 返回码：200 成功、800 二维码已过期、301 本机登录态失效、400 参数错误。
+     */
+    fun qrAuthStep(key: String, traceId: String, type: Int, cb: (Result<JSONObject>) -> Unit) {
+        if (Prefs.userId <= 0) {
+            // userid 是必传参数，本地缺失时先补一次账号信息
+            account {
+                if (Prefs.userId <= 0) {
+                    cb(Result.failure(ApiException(301, "登录状态异常，请重新登录")))
+                } else {
+                    doQrAuthStep(key, traceId, type, cb)
+                }
+            }
+            return
+        }
+        doQrAuthStep(key, traceId, type, cb)
+    }
+
+    private fun doQrAuthStep(key: String, traceId: String, type: Int, cb: (Result<JSONObject>) -> Unit) {
+        val d = JSONObject()
+        d.put("key", key)
+        d.put("type", type)
+        d.put("userid", Prefs.userId)
+        d.put("checkToken", ApiClient.CHECK_TOKEN)
+        d.put("clientTraceId", traceId)
+        ApiClient.get("login/qrcode/server/login", d) { cb(it) }
     }
 
     fun account(cb: (Result<JSONObject>) -> Unit) {

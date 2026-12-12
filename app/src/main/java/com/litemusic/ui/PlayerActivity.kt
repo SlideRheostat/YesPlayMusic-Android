@@ -16,6 +16,7 @@ import android.text.InputType
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -294,14 +295,11 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
                 else -> true
             }
         }
-        // 点击封面切换歌词界面（仅竖屏）；长按下载封面
+        // 点击封面切换歌词界面（仅竖屏）；长按下载封面由上面的 OnTouchListener 内的
+        // longPressAction 处理（该监听恒消费事件，View 自身的长按回调不会触发）
         cover.setOnClickListener { if (!isLand) toggleLyric() }
         // 歌词不足一屏时，上下空白区域也可点击返回封面
         lyricScroll.setOnClickListener { if (!isLand) toggleLyric() }
-        cover.setOnLongClickListener {
-            promptDownloadCover()
-            true
-        }
         btnTrans.setOnClickListener { onTransClick() }
         updateTransBtn()
         syncLyricVisibility()
@@ -1326,6 +1324,8 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
 
     private fun promptDownloadCover() {
         val song = PlayerService.instance?.currentSong ?: return
+        // 长按手势反馈：识别成功即轻震一次，提示长按已生效
+        cover.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         if (song.cover.isNullOrEmpty()) {
             Toast.makeText(this, R.string.no_cover, Toast.LENGTH_SHORT).show()
             return
@@ -1336,7 +1336,9 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             .setPositiveButton(R.string.download) { _, _ -> startCoverDownload(song) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
-        ThemeAccent.applyDialog(dialog, this)
+        // 与进度条、当前歌词行共用封面取色，取色失败时回落自定义主题色
+        val dialogAccent = if (coverAccentColor != 0) coverAccentColor else ThemeAccent.primary(this)
+        ThemeAccent.applyDialog(dialog, this, dialogAccent)
     }
 
     private fun startCoverDownload(song: Song) {
@@ -1433,13 +1435,14 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
         }.start()
     }
 
-    /** 播放列表面板：包含当前歌曲，按真实播放顺序展示，当前歌曲用主题色强调 */
+    /** 播放列表面板：包含当前歌曲，按真实播放顺序展示，当前歌曲用封面取色强调 */
     private fun showQueue() {
         val s = PlayerService.instance ?: return
         val entries = s.queueWindow(1, 8)
         if (entries.isEmpty()) return
         val labels = entries.map { "${it.song.name} - ${it.song.artists}" }
-        val activeColor = ThemeAccent.primary(this)
+        // 与进度条、当前歌词行使用同一封面取色；取色未完成/失败时 coverAccentColor 已回落主题色
+        val activeColor = if (coverAccentColor != 0) coverAccentColor else ThemeAccent.primary(this)
         val normalColor = com.google.android.material.color.MaterialColors.getColor(
             btnQueue, com.google.android.material.R.attr.colorOnSurface, 0
         )
@@ -1522,7 +1525,9 @@ class PlayerActivity : AppCompatActivity(), PlayerService.Listener {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
-        ThemeAccent.applyDialog(dialog, this)
+        // 弹窗内输入框、光标与取消/确定按钮统一使用当前歌曲封面取色（与进度条一致）
+        val dialogAccent = if (coverAccentColor != 0) coverAccentColor else ThemeAccent.primary(this)
+        ThemeAccent.applyDialog(dialog, this, dialogAccent)
     }
 
     private fun addToPlaylist(pid: Long, song: Song) {

@@ -8,7 +8,6 @@
     android:gravity="top"
     android:orientation="horizontal"
     android:paddingStart="16dp"
-    android:paddingTop="6dp"
     android:paddingEnd="8dp">
 
     <com.google.android.material.imageview.ShapeableImageView
@@ -23,9 +22,12 @@
         app:srcCompat="@drawable/ic_music_note"
         app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded8" />
 
+    <!-- 文本块保留顶部 6dp 内边距（放在自身而不放在行容器上），
+         这样封面/时长/红心可以直接以整行 56dp 的几何中心对齐 -->
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
         android:layout_weight="2"
         android:orientation="vertical">
 
@@ -48,26 +50,27 @@
             android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
-    <!-- 高度铺满整行，保证长按专辑列任意位置都能命中；文字仍贴顶与歌名对齐 -->
+    <!-- 高度铺满整行，保证长按专辑列任意位置都能命中；文字与封面、时长同处行卡片的垂直中心 -->
     <TextView
         android:id="@+id/album_column"
         android:layout_width="0dp"
         android:layout_height="match_parent"
         android:layout_weight="3"
         android:ellipsize="end"
-        android:gravity="top"
+        android:gravity="center_vertical"
         android:maxLines="1"
         android:paddingStart="16dp"
         android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
         android:textColor="?attr/colorOnSurfaceVariant"
         android:visibility="gone" />
 
-    <!-- 尾部固定 48dp：时长/缓存大小与红心按钮占位一致，保证各列表文本截断位置统一 -->
+    <!-- 尾部宽度至少 48dp 与红心按钮占位一致；体积较长时按内容加宽，避免被截断 -->
     <TextView
         android:id="@+id/size"
-        android:layout_width="48dp"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center_vertical"
+        android:minWidth="48dp"
         android:ellipsize="end"
         android:gravity="end|center_vertical"
         android:maxLines="1"

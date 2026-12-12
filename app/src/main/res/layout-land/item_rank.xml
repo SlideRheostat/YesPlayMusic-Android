@@ -8,7 +8,6 @@
     android:gravity="top"
     android:orientation="horizontal"
     android:paddingStart="16dp"
-    android:paddingTop="6dp"
     android:paddingEnd="16dp">
 
     <TextView
@@ -31,9 +30,11 @@
         app:srcCompat="@drawable/ic_music_note"
         app:shapeAppearanceOverlay="@style/ShapeAppearance.Lite.Rounded8" />
 
+    <!-- 文本块保留顶部 6dp，使封面/名次/播放次数以整行几何中心对齐 -->
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
         android:layout_weight="2"
         android:orientation="vertical">
 
@@ -56,14 +57,14 @@
             android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
-    <!-- 专辑列：与歌单歌曲行同样的权重比例，宽度自适应 -->
+    <!-- 专辑列：与歌单歌曲行同样的权重比例，文字与封面/播放次数同处行卡片垂直中心 -->
     <TextView
         android:id="@+id/album_column"
         android:layout_width="0dp"
         android:layout_height="match_parent"
         android:layout_weight="3"
         android:ellipsize="end"
-        android:gravity="top"
+        android:gravity="center_vertical"
         android:maxLines="1"
         android:paddingStart="16dp"
         android:textAppearance="@style/TextAppearance.Material3.BodyLarge"

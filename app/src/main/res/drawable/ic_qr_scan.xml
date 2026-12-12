@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 扫码登录入口图标：三个定位角 + 右下角码点，与设置图标同为 24dp 线性风格 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M3,3h8v8H3V3zM5.5,5.5v3h3v-3H5.5z" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M13,3h8v8h-8V3zM15.5,5.5v3h3v-3h-3z" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M3,13h8v8H3V13zM5.5,15.5v3h3v-3h-3z" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M13,13h3v3h-3V13zM18,13h3v3h-3V13zM13,18h3v3h-3V18zM18,18h3v3h-3V18z" />
+</vector>

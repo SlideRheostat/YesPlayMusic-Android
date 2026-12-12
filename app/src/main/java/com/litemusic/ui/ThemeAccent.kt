@@ -74,8 +74,6 @@ object ThemeAccent {
         return blend(color(context), surface, 0.72f)
     }
 
-    fun onPrimary(context: Context): Int = onAccent(primary(context))
-
     fun onContainer(context: Context): Int = onAccent(container(context))
 
     /** 底栏选中图标色：使用主色容器的前景色 */
@@ -128,6 +126,24 @@ object ThemeAccent {
         apply(root, context)
         // 单选列表的行由 ListView 在首次布局时才创建，布局结束后再补一次
         root.post { apply(root, context) }
+    }
+
+    /**
+     * 对话框着色（指定强调色）：用于播放页等用封面取色替代主题色的场景。
+     * 配色关系与全局主题一致，只是把 seed 换成传入颜色。
+     */
+    fun applyDialog(dialog: Dialog, context: Context, accent: Int) {
+        val root = dialog.window?.decorView ?: return
+        val surface = themeColor(context, com.google.android.material.R.attr.colorSurface)
+        val container = blend(accent, surface, 0.72f)
+        val onAccentColor = onAccent(accent)
+        val onContainerColor = onAccent(container)
+        val applyAccent = {
+            walk(root, context, accent, container, onAccentColor, onContainerColor)
+        }
+        applyAccent()
+        // 单选列表的行由 ListView 在首次布局时才创建，布局结束后再补一次
+        root.post { applyAccent() }
     }
 
     /**

@@ -260,6 +260,13 @@ class PlayerService : Service() {
     private var stoppedByUser = false
 
     /**
+     * 因音频焦点被外界（通话、其它播放器）占用而自动暂停。
+     * 置位后若系统把焦点还回来（AUDIOFOCUS_GAIN），自动续播；
+     * 任何非焦点原因的暂停（用户点暂停、耳机拔出）都会清零该标记。
+     */
+    private var pausedForFocus = false
+
+    /**
      * 连续播放失败计数。达到队列长度后停止跳歌，
      * 防止整队不可播（VIP/无版权/接口异常）时后台无限循环请求、跑掉巨额流量。
      * 任一首成功开播即清零。
@@ -432,6 +439,23 @@ class PlayerService : Service() {
         }
     }
 
+    /**
+     * 队列被外部从队首裁剪后调用（私人FM 滑动窗口只保留最近一段已听歌曲）。
+     * queue 与外部列表是同一实例，size 已缩减；这里同步当前下标与真实播放顺序，
+     * 否则 index / order / orderPos 会整体错位（表现为切歌跳到错误的歌或下标越界）。
+     */
+    fun onQueueTrimmed(removed: Int) {
+        if (removed <= 0 || queue.isEmpty()) return
+        index = if (index >= removed) index - removed else 0
+        index = index.coerceIn(0, queue.size - 1)
+        // FM 始终顺序播放，重建即可把 order 与新队列对齐，orderPos 落回当前歌曲
+        rebuildOrder(index)
+        // 队首被裁剪不影响"等补歌"状态，但旧超时回调已无意义，直接清掉
+        fmWaitingAppend = false
+        handler.removeCallbacks(fmWaitTimeout)
+        saveSession()
+    }
+
     fun togglePlay() {
         if (mp == null || duration == 0) {
             if (currentSong != null) {
@@ -446,6 +470,9 @@ class PlayerService : Service() {
 
     fun resume() {
         val p = mp ?: return
+        // 焦点仍被通话/其它应用占用时不强行出声，等系统把焦点还回来再自动续播
+        if (!requestAudioFocus()) return
+        pausedForFocus = false
         try {
             p.start()
             playing = true
@@ -458,6 +485,8 @@ class PlayerService : Service() {
     }
 
     fun pause() {
+        // 任何主动暂停（用户点暂停、耳机拔出、切歌）都取消"焦点恢复后自动续播"
+        pausedForFocus = false
         val p = mp ?: return
         try {
             p.pause()
@@ -1123,13 +1152,40 @@ class PlayerService : Service() {
     /**
      * 焦点监听必须是单例：若每次请求都传新 lambda，切歌时系统会向旧 lambda 发
      * LOSS_TRANSIENT，导致刚 start 的新播放器被立即 pause。
+     *
+     * 焦点丢失一律暂停并记录"被外界打断"；焦点还回来（GAIN）时自动续播，
+     * 这样通话/其它应用播放结束后音乐能自己接着放。
      */
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            -> if (playing) pause()
+            -> handler.post { pauseByFocusLoss() }
+
+            AudioManager.AUDIOFOCUS_GAIN -> handler.post { resumeAfterFocusGain() }
         }
+    }
+
+    /** 外界抢走焦点：暂停，并记住这是"被打断"而不是用户主动暂停 */
+    private fun pauseByFocusLoss() {
+        if (!playing) return
+        pause()
+        // 必须写在 pause() 之后：pause() 内部会清空该标记
+        pausedForFocus = true
+    }
+
+    /** 焦点恢复：只有此前是被打断暂停的才自动续播，用户主动暂停保持暂停 */
+    private fun resumeAfterFocusGain() {
+        if (!pausedForFocus) return
+        if (playing) {
+            pausedForFocus = false
+            return
+        }
+        if (mp == null || duration <= 0) {
+            pausedForFocus = false
+            return
+        }
+        resume()
     }
 
     private fun requestAudioFocus(): Boolean {

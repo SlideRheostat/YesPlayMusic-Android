@@ -6,13 +6,11 @@ import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.Bundle
-import android.os.SystemClock
 import android.text.InputType
 import android.view.GestureDetector
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.ImageButton
@@ -41,10 +39,6 @@ import com.litemusic.R
 import com.litemusic.Song
 import com.litemusic.player.PlayerService
 import com.litemusic.player.PlayerWidget
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /**
  * 我的页。
@@ -62,16 +56,12 @@ class MineFragment : Fragment() {
     private var likedSongs: List<Song> = emptyList()
     private var likedId = 0L
     private var likedLoading = false
-    private var playlistsExpanded = true
-    private var albumsExpanded = true
-    private var artistsExpanded = true
     private var albumsFailed = false
     private var albumsError: String? = null
     private var playlistsFailed = false
     private var artistsFailed = false
 
     // ---- 横屏音乐库状态 ----
-    private var currentTab = TAB_PLAYLISTS
     /** 竖屏当前展示的音乐库分类（歌单/专辑/艺人/排行） */
     private var portraitSection = SECTION_PLAYLIST
     private var rankMode = RANK_WEEK
@@ -87,16 +77,8 @@ class MineFragment : Fragment() {
     private var likedCount: TextView? = null
     private var likedPlay: ImageButton? = null
     private var heroSongs: RecyclerView? = null
-    private var tabItems: LinearLayout? = null
-    private var tabIndicator: View? = null
-    private var tabCenters = FloatArray(0)
-    private var tabActiveColor = 0
-    private var tabInactiveColor = 0
-    /** 已写入的标签颜色，避免滚动时每帧重复 setTextColor 触发重绘 */
-    private val tabColorCache = HashMap<Int, Int>()
 
     // 横屏：五个分类页各自一个 RecyclerView，由 ViewPager2 承载
-    private var pager: ViewPager2? = null
     private var playlistPage: LibPageAdapter? = null
     private var albumPage: LibPageAdapter? = null
     private var artistPage: LibPageAdapter? = null
@@ -104,28 +86,12 @@ class MineFragment : Fragment() {
     private var rankPage: LibPageAdapter? = null
     /** 历史页当前展示的歌曲，点击行时用它整队播放 */
     private var historySongs: List<Song> = emptyList()
-    private var fakeDragging = false
-    private var dragProgress = 0f
     private var heroSongsShown: List<Song> = emptyList()
 
-    /** 点击分类时的缩放状态；指示条位置完全由页面滚动驱动，与底栏一致 */
-    private var tapAnimating = false
-    private var tapFrom = 0f
-    private var tapTo = 0f
-    /** 点击切页期间抑制途经页的标签点亮，目标标签在动画结束时与指示条同步切换 */
-    private var suppressTabColors = false
-    /** 等待大卡片收起后再触发的目标页；-1 表示没有待处理切页 */
-    private var pendingScrollIndex = -1
-    private var appBarOffset = 0
-    private var appBarRange = 1
-    private var appBarOffsetListener: AppBarLayout.OnOffsetChangedListener? = null
-    /** 分类切换期间（收起卡片 + 页面滚动）暂缓列表刷新，避免动画末尾掉帧 */
-    private var transitionActive = false
+    /** 分类条交互（指示条跟手、拖拽吸附、折叠后切页），与首页共用同一实现 */
+    private var tabStrip: TabStripController? = null
+    /** 分类切换期间积压的列表刷新，停稳后统一补做 */
     private var pendingRebuild = false
-    /** 点击切页动画令牌：新的切页或手指拖拽都会使旧动画失效 */
-    private var pageScrollToken = 0
-    private val pageScrollInterpolator =
-        androidx.core.view.animation.PathInterpolatorCompat.create(0.05f, 0.7f, 0.1f, 1f)
 
     /** 横屏卡片网格列数：与首页使用同一套按宽度计算的规则，不再写死 */
     private var landColumns = 2
@@ -179,26 +145,9 @@ class MineFragment : Fragment() {
         }
     }
 
-    /** 竖屏：自建歌单左滑删除，露出红色垃圾桶 */
-    private fun attachPortraitSwipe() {
-        // 已移除滑动删除，保留长按删除
-    }
-
     /** 自建歌单：未收藏、非历史、创建者是自己 */
     private fun isMyPlaylist(p: Playlist): Boolean =
         !p.history && !p.subscribed && p.creatorId > 0 && p.creatorId == Prefs.userId
-
-    private fun confirmDeletePlaylist(p: Playlist, onCancel: () -> Unit = {}) {
-        val dialog = MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.delete_playlist)
-            .setMessage(getString(R.string.delete_playlist_confirm, p.name))
-            .setPositiveButton(R.string.delete) { _, _ -> deletePlaylistDirect(p) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> onCancel() }
-            .setOnCancelListener { onCancel() }
-            .show()
-        // 对话框是独立窗口，需单独注入自定义主题色，否则按钮残留默认红
-        ThemeAccent.applyDialog(dialog, requireContext())
-    }
 
     /** 长按进度走满后直接删除自建歌单 */
     private fun deletePlaylistDirect(p: Playlist) {
@@ -222,16 +171,6 @@ class MineFragment : Fragment() {
 
     private fun setupLibrary(view: View) {
         appBar = view.findViewById(R.id.app_bar)
-        // 跟踪大卡片折叠进度：完全收起后再开始页面平滑滚动
-        appBarOffsetListener = AppBarLayout.OnOffsetChangedListener { layout, offset ->
-            appBarOffset = offset
-            appBarRange = layout.totalScrollRange
-            if (pendingScrollIndex >= 0 && layout.totalScrollRange > 0 &&
-                -offset >= layout.totalScrollRange
-            ) {
-                startPendingPageScroll()
-            }
-        }.also { appBar?.addOnOffsetChangedListener(it) }
         likedCard = view.findViewById(R.id.liked_card)
         likedCover = view.findViewById(R.id.liked_cover)
         likedCount = view.findViewById(R.id.liked_count)
@@ -260,430 +199,55 @@ class MineFragment : Fragment() {
         historyPage = LibPageAdapter(SECTION_HISTORY)
         rankPage = LibPageAdapter(SECTION_RANKING)
 
-        pager = view.findViewById<ViewPager2>(R.id.library_pager)?.apply {
+        val pager = view.findViewById<ViewPager2>(R.id.library_pager)?.apply {
             orientation = ViewPager2.ORIENTATION_HORIZONTAL
             isUserInputEnabled = false
             offscreenPageLimit = TAB_COUNT - 1
             adapter = LibraryPagerAdapter()
-            registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-                override fun onPageScrolled(
-                    position: Int,
-                    positionOffset: Float,
-                    positionOffsetPixels: Int,
-                ) {
-                    dragProgress = position + positionOffset
-                    // 指示条与页面滚动完全同步，和底栏一致
-                    moveIndicatorByPage(position, positionOffset)
-                    applyTabColorsProgress(position, positionOffset)
-                    // 点按切页：前半程放大、后半程恢复
-                    if (tapAnimating && !fakeDragging) {
-                        val span = tapTo - tapFrom
-                        if (span != 0f) {
-                            val progress = ((position + positionOffset) - tapFrom) / span
-                            val p = progress.coerceIn(0f, 1f)
-                            val scale = 1f + 0.12f * sin(PI * p).toFloat()
-                            tabIndicator?.scaleX = scale
-                            tabIndicator?.scaleY = scale
-                        }
-                    }
-                }
-
-                override fun onPageSelected(position: Int) {
-                    // 点击切页动画进行中：途经页不点亮，等动画结束时统一设置目标标签
-                    if (suppressTabColors) return
-                    if (currentTab != position) {
-                        currentTab = position
-                        // 滑动过程由 onPageScrolled 做渐变，停稳后再精确落色
-                        if (!transitionActive) updateTabColors()
-                        if (position == TAB_RANKING && !rankLoaded) loadRanking()
-                        if (position == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
-                    }
-                }
-
-                override fun onPageScrollStateChanged(state: Int) {
-                    if (state == ViewPager2.SCROLL_STATE_IDLE) finishTransition()
-                }
-            })
-        }
+        } ?: return
 
         val bar = view.findViewById<View>(R.id.library_tabs)
-        tabItems = view.findViewById(R.id.library_tab_items)
-        tabIndicator = view.findViewById(R.id.library_tab_indicator)
-        tabActiveColor = ThemeAccent.primary(requireContext())
-        tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
-        tabInactiveColor = MaterialColors.getColor(
-            bar, com.google.android.material.R.attr.colorOnSurfaceVariant, 0
-        )
-        for (i in TAB_IDS.indices) {
-            val item = view.findViewById<TextView>(TAB_IDS[i])
-            item.setOnClickListener { selectLibraryTab(i, animate = true) }
-            item.setOnTouchListener(tabTouchListener(bar))
-        }
-        updateTabColors()
-        bar.post {
-            refreshTabCenters()
-            moveIndicatorByPage(pager?.currentItem ?: 0, 0f)
-        }
-        bar.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-            // 仅在宽度变化（旋转/尺寸调整）时重新定位
-            if (right - left != oldRight - oldLeft) {
-                refreshTabCenters()
-                moveIndicatorByPage(pager?.currentItem ?: 0, 0f)
-            }
-        }
-    }
-
-    /** 点击分类：先收起上方大卡片，收好后再让页面平滑滚动，指示条完全跟随页面滚动 */
-    private fun selectLibraryTab(index: Int, animate: Boolean) {
-        if (!isAdded) return
-        // 上一次分类条拖拽若未正常收尾，先退出 fakeDrag，否则后续点击会被吞掉（表现为分类条卡死）
-        pager?.let {
-            if (it.isFakeDragging) {
-                it.endFakeDrag()
-                fakeDragging = false
-            }
-        }
-        val p = pager
-        val target = p?.currentItem ?: currentTab
-        // 已经在等待/切换同一目标，不重复触发
-        if (p != null && pendingScrollIndex == index) return
-        if (p != null && tapAnimating && tapTo.toInt() == index) return
-        if (p != null && target != index && animate) {
-            // 切换期间暂缓异步数据刷新，避免排行等内容在动画末尾重建导致卡顿
-            transitionActive = true
-            suppressTabColors = true
-            if (index == TAB_RANKING && !rankLoaded) loadRanking()
-            if (index == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
-            collapseThenScroll(index, p)
-        } else {
-            if (index == TAB_RANKING && !rankLoaded) loadRanking()
-            if (index == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
-            suppressTabColors = false
-            currentTab = index
-            updateTabColors()
-            pendingScrollIndex = -1
-            transitionActive = false
-            tapAnimating = false
-            tabIndicator?.animate()?.cancel()
-            tabIndicator?.scaleX = 1f
-            tabIndicator?.scaleY = 1f
-            if (p != null && target != index) p.setCurrentItem(index, false)
-            moveIndicatorToCenter(index)
-            appBar?.setExpanded(false, true)
-            if (pendingRebuild) {
-                pendingRebuild = false
-                rebuildNow()
-            }
-        }
-    }
-
-    /** 先收起大卡片，等折叠完成后再触发页面平滑滚动 */
-    private fun collapseThenScroll(index: Int, p: ViewPager2) {
-        val bar = appBar
-        if (bar == null || appBarRange <= 0 || -appBarOffset >= appBarRange) {
-            startPageScroll(index, p)
-            return
-        }
-        pendingScrollIndex = index
-        bar.setExpanded(false, true)
-        // 兜底：折叠回调未到达完全收起时也能继续切页
-        bar.postDelayed({
-            if (pendingScrollIndex == index) startPendingPageScroll()
-        }, 500)
-    }
-
-    private fun startPendingPageScroll() {
-        val index = pendingScrollIndex
-        if (index < 0) return
-        pendingScrollIndex = -1
-        val p = pager ?: return
-        startPageScroll(index, p)
-    }
-
-    /**
-     * 大卡片已收起，用固定时长的位移动画切页（比 ViewPager2 自带的远距离滚动更快）。
-     * 只驱动分类页自身的滚动，不进入 fakeDrag，也不影响其他界面的动画。
-     */
-    private fun startPageScroll(index: Int, p: ViewPager2) {
-        if (!isAdded || !p.isAttachedToWindow) {
-            suppressTabColors = false
-            return
-        }
-        val rv = p.getChildAt(0) as? RecyclerView ?: run {
-            p.setCurrentItem(index, false)
-            currentTab = index
-            suppressTabColors = false
-            updateTabColors()
-            moveIndicatorToCenter(index)
-            finishTransition()
-            return
-        }
-        if (p.isFakeDragging) p.endFakeDrag()
-        tapFrom = dragProgress
-        tapTo = index.toFloat()
-        tapAnimating = true
-        transitionActive = true
-        val token = ++pageScrollToken
-        val width = rv.width.coerceAtLeast(1)
-        val fromOffset = rv.computeHorizontalScrollOffset()
-        val toOffset = index * width
-        val pages = abs(toOffset - fromOffset).toFloat() / width
-        val duration = (260f + 70f * pages).toLong().coerceIn(300L, 640L)
-        val startTime = SystemClock.uptimeMillis()
-        val runner = object : Runnable {
-            override fun run() {
-                if (token != pageScrollToken || !isAdded || pager !== p ||
-                    !p.isAttachedToWindow
-                ) {
-                    return
-                }
-                val t = ((SystemClock.uptimeMillis() - startTime).toFloat() / duration)
-                    .coerceIn(0f, 1f)
-                val target = fromOffset + (toOffset - fromOffset) *
-                    pageScrollInterpolator.getInterpolation(t)
-                rv.scrollBy((target - rv.computeHorizontalScrollOffset()).toInt(), 0)
-                if (t < 1f) {
-                    p.postOnAnimation(this)
-                } else {
-                    // 位移已到位，同步 ViewPager2 当前页，并让目标标签与指示条同帧落定
-                    p.setCurrentItem(index, false)
-                    currentTab = index
-                    suppressTabColors = false
-                    updateTabColors()
-                    moveIndicatorToCenter(index)
-                    finishTransition()
-                }
-            }
-        }
-        p.postOnAnimation(runner)
-    }
-
-    /** 切换收尾：复位指示条缩放，并补做切换期间积压的列表刷新 */
-    private fun finishTransition() {
-        val wasTapAnimating = tapAnimating
-        transitionActive = false
-        if (wasTapAnimating) {
-            tapAnimating = false
-            tabIndicator?.animate()?.cancel()
-            tabIndicator?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(150)?.start()
-        } else {
-            // 拖拽停稳后精确落色，避免停在渐变中间
-            currentTab = pager?.currentItem ?: currentTab
-            updateTabColors()
-        }
-        if (pendingRebuild) {
-            pendingRebuild = false
-            view?.postDelayed({
-                if (!isAdded) return@postDelayed
-                // 若延迟期间又开始了新的分类切换，继续积压到下一次停稳
-                if (transitionActive) pendingRebuild = true else rebuildNow()
-            }, 180)
-        }
-    }
-
-    private fun updateTabColors() {
-        applyTabColors(currentTab)
-    }
-
-    private fun applyTabColors(selected: Int) {
-        val v = view ?: return
-        tabColorCache.clear()
-        for (i in TAB_IDS.indices) {
-            val color = if (i == selected) tabActiveColor else tabInactiveColor
-            tabColorCache[i] = color
-            v.findViewById<TextView>(TAB_IDS[i]).setTextColor(color)
-        }
-    }
-
-    /**
-     * 滑动过程中的标签渐变：指示条前端碰到标签边界时开始，
-     * 中心到达标签中心时完全点亮；点击动画只处理起点与终点。
-     */
-    private fun applyTabColorsProgress(position: Int, offset: Float) {
-        val items = tabItems ?: return
-        val indicator = tabIndicator ?: return
-        if (items.childCount < TAB_COUNT || tabCenters.size < TAB_COUNT || indicator.width == 0) return
-        val from = position.coerceIn(0, TAB_COUNT - 1)
-        val to = (from + 1).coerceAtMost(TAB_COUNT - 1)
-        val center = tabCenters[from] + (tabCenters[to] - tabCenters[from]) * offset
-        val half = indicator.width / 2f
-
-        val first: Int
-        val second: Int
-        if (tapAnimating) {
-            first = tapFrom.roundToInt().coerceIn(0, TAB_COUNT - 1)
-            second = tapTo.roundToInt().coerceIn(0, TAB_COUNT - 1)
-        } else {
-            first = from
-            second = to
-        }
-
-        for (i in 0 until items.childCount) {
-            val tv = items.getChildAt(i) as? TextView ?: continue
-            val amount = if (i == first || i == second) TabStrip.activation(tabCenters, center, i, half) else 0f
-            val eased = amount * amount * (3f - 2f * amount)
-            val color = TabStrip.blend(tabInactiveColor, tabActiveColor, eased)
-            // 颜色未变化时不重复设置，降低滑动期间的重绘压力
-            if (tabColorCache[i] != color) {
-                tabColorCache[i] = color
-                tv.setTextColor(color)
-            }
-        }
-    }
-
-    private fun refreshTabCenters() {
-        val items = tabItems ?: return
-        if (items.childCount < TAB_COUNT) return
-        val centers = FloatArray(TAB_COUNT)
-        for (i in 0 until TAB_COUNT) {
-            val child = items.getChildAt(i)
-            centers[i] = child.left + child.width / 2f
-        }
-        tabCenters = centers
-    }
-
-    /** 根据 ViewPager2 的滚动进度移动指示条，点击与拖拽共用 */
-    private fun moveIndicatorByPage(position: Int, offset: Float) {
-        val indicator = tabIndicator ?: return
-        if (tabCenters.size < TAB_COUNT || indicator.width == 0) return
-        val from = position.coerceIn(0, TAB_COUNT - 1)
-        val to = (from + 1).coerceAtMost(TAB_COUNT - 1)
-        val center = tabCenters[from] + (tabCenters[to] - tabCenters[from]) * offset
-        indicator.translationX = center - indicator.width / 2f
-    }
-
-    /** 指示条直接对齐某个分类（无动画） */
-    private fun moveIndicatorToCenter(index: Int) {
-        val indicator = tabIndicator ?: return
-        if (tabCenters.size < TAB_COUNT || indicator.width == 0) return
-        indicator.animate().cancel()
-        indicator.translationX = tabCenters[index] - indicator.width / 2f
-        indicator.scaleX = 1f
-        indicator.scaleY = 1f
-    }
-
-    /**
-     * 分类条拖拽：通过 ViewPager2 的 fakeDrag 让整个内容页跟手滚动，
-     * 指示条由 onPageScrolled 同步移动；未超过 touchSlop 时交给 TextView 处理点击。
-     */
-    private fun tabTouchListener(bar: View): View.OnTouchListener {
-        val slop = ViewConfiguration.get(requireContext()).scaledTouchSlop
-        var downX = 0f
-        var downY = 0f
-        var lastX = 0f
-        var dragging = false
-        return View.OnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX
-                    downY = e.rawY
-                    lastX = e.rawX
-                    dragging = false
-                    false
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX
-                    val dy = e.rawY - downY
-                    if (!dragging && abs(dx) > slop && abs(dx) > abs(dy)) {
-                        val p = pager
-                        // 手指接管：让进行中的点击切页动画立即失效
-                        pageScrollToken++
-                        if (p != null && p.beginFakeDrag()) {
-                            dragging = true
-                            fakeDragging = true
-                            // 拖拽接管：取消待处理的点击切页，动画期间暂缓列表刷新
-                            tapAnimating = false
-                            suppressTabColors = false
-                            pendingScrollIndex = -1
-                            transitionActive = true
-                            dragProgress = p.currentItem.toFloat()
-                            lastX = e.rawX
-                            tabIndicator?.animate()?.cancel()
-                            tabIndicator?.scaleX = 1.15f
-                            tabIndicator?.scaleY = 1.15f
-                            // 避免 AppBarLayout 在横向拖拽时抢走触摸事件
-                            bar.parent?.requestDisallowInterceptTouchEvent(true)
+        val items = view.findViewById<LinearLayout>(R.id.library_tab_items)
+        val indicator = view.findViewById<View>(R.id.library_tab_indicator)
+        // 分类条交互（指示条/拖拽/折叠后切页）与首页共用同一实现
+        tabStrip = TabStripController(pager, bar, items, indicator, appBar, TAB_COUNT).apply {
+            // 切换前后按需取数，避免动画末尾才返回造成卡顿
+            onBeforeSelect = { loadSectionData(it) }
+            onPageSelected = { loadSectionData(it) }
+            // 停稳后补做切换期间积压的列表刷新
+            onSettled = {
+                if (pendingRebuild) {
+                    pendingRebuild = false
+                    view.postDelayed({
+                        if (!isAdded) return@postDelayed
+                        if (tabStrip?.transitionActive == true) {
+                            pendingRebuild = true
+                        } else {
+                            rebuildNow()
                         }
-                    }
-                    if (dragging) {
-                        val delta = e.rawX - lastX
-                        lastX = e.rawX
-                        if (delta != 0f) {
-                            val spacing = if (tabCenters.size > 1) {
-                                tabCenters[1] - tabCenters[0]
-                            } else 1f
-                            val scale = if (spacing > 0f) bar.width / spacing else 1f
-                            pager?.fakeDragBy(-delta * scale)
-                        }
-                        true
-                    } else {
-                        false
-                    }
+                    }, 180)
                 }
-
-                MotionEvent.ACTION_UP -> {
-                    if (dragging) {
-                        dragging = false
-                        bar.parent?.requestDisallowInterceptTouchEvent(false)
-                        endTabDrag(snap = true)
-                        true
-                    } else {
-                        false
-                    }
+            }
+            // 点击已选中的分类：收起大卡片，并立即补做积压刷新
+            onSelectCurrent = {
+                cancelTransition()
+                appBar?.setExpanded(false, true)
+                if (pendingRebuild) {
+                    pendingRebuild = false
+                    rebuildNow()
                 }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    if (dragging) {
-                        dragging = false
-                        bar.parent?.requestDisallowInterceptTouchEvent(false)
-                        endTabDrag(snap = false)
-                        true
-                    } else {
-                        false
-                    }
-                }
-
-                else -> false
             }
         }
+        for (i in TAB_IDS.indices) {
+            tabStrip?.attachTab(view.findViewById(TAB_IDS[i]), i)
+        }
+        tabStrip?.bind()
     }
 
-    /** 结束分类条拖拽：归零速度后吸附到最近页，取消时回到当前页 */
-    private fun endTabDrag(snap: Boolean) {
-        if (!fakeDragging) return
-        fakeDragging = false
-        tabIndicator?.animate()?.cancel()
-        tabIndicator?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(120)?.start()
-        val p = pager ?: return
-        if (!p.isAttachedToWindow) return
-        if (!snap) {
-            p.endFakeDrag()
-            p.setCurrentItem(currentTab, true)
-            return
-        }
-        val nearest = dragProgress.roundToInt().coerceIn(0, TAB_COUNT - 1)
-        // 先保持约 120ms 零位移，使 FakeDrag 记录的滑动速度归零，避免松手后甩到更远页
-        val start = SystemClock.uptimeMillis()
-        val freeze = object : Runnable {
-            override fun run() {
-                if (!isAdded || pager !== p || !p.isAttachedToWindow) {
-                    // 兜底退出 fakeDrag，避免停在拖拽状态导致分类条卡死
-                    if (p.isFakeDragging) p.endFakeDrag()
-                    return
-                }
-                if (SystemClock.uptimeMillis() - start < 120) {
-                    p.fakeDragBy(0f)
-                    p.postDelayed(this, 20)
-                } else {
-                    p.endFakeDrag()
-                    p.post {
-                        if (p.currentItem != nearest) p.setCurrentItem(nearest, true)
-                    }
-                }
-            }
-        }
-        freeze.run()
+    /** 进入某个分类页时才需要的取数（排行 / 历史） */
+    private fun loadSectionData(index: Int) {
+        if (index == TAB_RANKING && !rankLoaded) loadRanking()
+        if (index == TAB_HISTORY) historyPage?.submit(buildHistoryRows())
     }
 
     private fun pageAdapterFor(tab: Int): LibPageAdapter? = when (tab) {
@@ -719,6 +283,10 @@ class MineFragment : Fragment() {
         settings.setOnClickListener {
             startActivity(Intent(requireContext(), SettingsActivity::class.java))
         }
+        // 设置左侧的扫码登录入口（扫描其他设备上显示的登录二维码）
+        v.findViewById<ImageButton>(R.id.btn_scan).setOnClickListener {
+            startActivity(ScanLoginActivity.launch(requireContext()))
+        }
     }
 
     private fun bindLandscapeHero() {
@@ -742,31 +310,21 @@ class MineFragment : Fragment() {
     // ---------- 数据刷新 ----------
 
     override fun onDestroyView() {
-        appBarOffsetListener?.let { appBar?.removeOnOffsetChangedListener(it) }
-        appBarOffsetListener = null
-        pendingScrollIndex = -1
-        tapAnimating = false
-        suppressTabColors = false
-        transitionActive = false
+        tabStrip?.detach()
+        tabStrip = null
         pendingRebuild = false
-        pageScrollToken++
         super.onDestroyView()
     }
 
     override fun onResume() {
         super.onResume()
         // 自定义主题色变化后重新着色分类条
-        if (tabItems != null) {
-            tabActiveColor = ThemeAccent.primary(requireContext())
-            tabIndicator?.let { ThemeAccent.tintBackground(it, tabActiveColor) }
-            updateTabColors()
-        }
+        tabStrip?.setActiveColor(ThemeAccent.primary(requireContext()))
         refresh()
     }
 
     private fun refresh() {
         if (isLandscape) rankLoaded = false
-        rebuild()
         if (Prefs.loggedIn) {
             val load = {
                 if (isLandscape) {
@@ -838,6 +396,9 @@ class MineFragment : Fragment() {
             playlistsFailed = false
             artistsFailed = false
         }
+        // 未登录分支会清空全部列表，这里必须同样重建一次：
+        // 否则退出登录后返回本页，界面仍停留在上一个账号的歌单/专辑/艺人
+        rebuild()
     }
 
     /**
@@ -969,7 +530,7 @@ class MineFragment : Fragment() {
         // 异步回调可能在 Fragment 已 detach 后到达，此时 getString 会抛 IllegalStateException
         if (!isAdded) return
         // 分类切换动画期间先积压，等页面停稳后再刷新，避免动画末尾掉帧
-        if (transitionActive) {
+        if (tabStrip?.transitionActive == true) {
             pendingRebuild = true
             return
         }
@@ -1168,7 +729,6 @@ class MineFragment : Fragment() {
                 TYPE_RANK_FILTER -> RankFilterVH(inf.inflate(R.layout.item_rank_filter, parent, false))
                 TYPE_RANK -> RankVH(inf.inflate(R.layout.item_rank, parent, false))
                 TYPE_DIVIDER -> DividerVH(inf.inflate(R.layout.item_divider, parent, false))
-                TYPE_DIVIDER_VERTICAL -> DividerVH(inf.inflate(R.layout.item_divider_vertical, parent, false))
                 TYPE_NEW_PLAYLIST -> NewPlaylistVH(inf.inflate(R.layout.item_new_playlist, parent, false))
                 TYPE_HISTORY_SONG -> RowVH(inf.inflate(R.layout.item_song, parent, false))
                 else -> CollectionCardVH(inf.inflate(R.layout.item_playlist, parent, false))
@@ -1206,7 +766,6 @@ class MineFragment : Fragment() {
             val inf = LayoutInflater.from(parent.context)
             return when (viewType) {
                 TYPE_HEADER -> HeaderVH(inf.inflate(R.layout.item_mine_header, parent, false))
-                TYPE_SECTION -> SectionVH(inf.inflate(R.layout.item_section_header, parent, false))
                 TYPE_HINT -> HintVH(inf.inflate(R.layout.item_hint, parent, false) as TextView)
                 TYPE_RANK_FILTER -> RankFilterVH(inf.inflate(R.layout.item_rank_filter, parent, false))
                 TYPE_RANK -> RankVH(inf.inflate(R.layout.item_rank, parent, false))
@@ -1220,7 +779,6 @@ class MineFragment : Fragment() {
             val row = rows[pos]
             when (h) {
                 is HeaderVH -> bindHeader(h)
-                is SectionVH -> bindSection(h, row)
                 is HintVH -> {
                     h.text.text = row.title
                     h.text.setOnClickListener { refresh() }
@@ -1266,6 +824,7 @@ class MineFragment : Fragment() {
             if (loggedIn) openLiked() else startActivity(Intent(requireContext(), LoginActivity::class.java))
         }
         h.settingsButton.setOnClickListener { startActivity(Intent(requireContext(), SettingsActivity::class.java)) }
+        h.scanButton.setOnClickListener { startActivity(ScanLoginActivity.launch(requireContext())) }
         h.sectionButton.text = sectionLabel(portraitSection)
         h.sectionButton.setOnClickListener { showSectionDialog() }
     }
@@ -1366,37 +925,6 @@ class MineFragment : Fragment() {
     private fun openLiked() {
         // 始终按「我喜欢的音乐」类型打开，右侧才会显示歌曲时长而不是红心
         startActivity(PlaylistActivity.liked(requireContext(), likedId))
-    }
-
-    // ---------- 分区 ----------
-
-    private fun bindSection(h: SectionVH, row: Row) {
-        h.title.text = row.title
-        val expanded = when (row.section) {
-            SECTION_PLAYLIST -> playlistsExpanded
-            SECTION_ALBUM -> albumsExpanded
-            else -> artistsExpanded
-        }
-        val count = when (row.section) {
-            SECTION_PLAYLIST -> playlists.size
-            SECTION_ALBUM -> albums.size
-            else -> artists.size
-        }
-        h.count.text = if (count > 0) "$count" else ""
-        h.chevron.animate().cancel()
-        h.chevron.animate()
-            .rotation(if (expanded) 0f else -90f)
-            .setDuration(250)
-            .setInterpolator(androidx.core.view.animation.PathInterpolatorCompat.create(0.05f, 0.7f, 0.1f, 1f))
-            .start()
-        h.root.setOnClickListener {
-            when (row.section) {
-                SECTION_PLAYLIST -> playlistsExpanded = !playlistsExpanded
-                SECTION_ALBUM -> albumsExpanded = !albumsExpanded
-                else -> artistsExpanded = !artistsExpanded
-            }
-            rebuild()
-        }
     }
 
     // ---------- 竖屏条目 ----------
@@ -1655,6 +1183,7 @@ class MineFragment : Fragment() {
         val favCount: TextView = v.findViewById(R.id.fav_count)
         val favPlay: ImageButton = v.findViewById(R.id.fav_play)
         val settingsButton: ImageButton = v.findViewById(R.id.btn_settings)
+        val scanButton: ImageButton = v.findViewById(R.id.btn_scan)
         val sectionButton: MaterialButton = v.findViewById(R.id.btn_library_section)
     }
 
@@ -1678,13 +1207,6 @@ class MineFragment : Fragment() {
         val count: TextView = v.findViewById(R.id.play_count)
         /** 横屏排行行独有的专辑列；竖屏布局没有该控件时为 null */
         val albumColumn: TextView? = v.findViewById(R.id.album_column)
-    }
-
-    private class SectionVH(v: View) : RecyclerView.ViewHolder(v) {
-        val root: LinearLayout = v.findViewById(R.id.section_root)
-        val title: TextView = v.findViewById(R.id.section_title)
-        val count: TextView = v.findViewById(R.id.section_count)
-        val chevron: ImageView = v.findViewById(R.id.section_chevron)
     }
 
     private class RowVH(v: View) : RecyclerView.ViewHolder(v) {
@@ -1740,13 +1262,11 @@ class MineFragment : Fragment() {
         const val HERO_SONG_COUNT = 8
 
         const val TYPE_HEADER = 0
-        const val TYPE_SECTION = 1
         const val TYPE_ITEM = 2
         const val TYPE_HINT = 3
         const val TYPE_RANK_FILTER = 4
         const val TYPE_RANK = 5
         const val TYPE_DIVIDER = 6
-        const val TYPE_DIVIDER_VERTICAL = 7
         const val TYPE_NEW_PLAYLIST = 8
         const val TYPE_HISTORY_SONG = 9
 

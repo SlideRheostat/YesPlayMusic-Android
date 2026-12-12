@@ -46,11 +46,12 @@
             android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
-    <!-- 尾部固定 48dp：时长/缓存大小与红心按钮占位一致，保证各列表文本截断位置统一 -->
+    <!-- 尾部队列：宽度至少 48dp 与红心按钮占位一致；体积较长时按内容加宽，避免被截断 -->
     <TextView
         android:id="@+id/size"
-        android:layout_width="48dp"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:minWidth="48dp"
         android:ellipsize="end"
         android:gravity="end|center_vertical"
         android:maxLines="1"

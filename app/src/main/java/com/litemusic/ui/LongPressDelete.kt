@@ -16,6 +16,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -46,6 +47,8 @@ object LongPressDelete {
             false
         }
         view.setOnLongClickListener {
+            // 长按识别成功即震动一次，提示用户保持按住直到进度走满
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             ProgressOverlay.start(overlayHost, hint, DURATION, onComplete)
             true
         }

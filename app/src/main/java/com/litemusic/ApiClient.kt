@@ -34,7 +34,7 @@ object ApiClient {
     private const val UA_ANDROID =
         "NeteaseMusic/9.5.61.260802021928(9005061);Dalvik/2.1.0 (Linux; U; Android 12; HBN-AL00 Build/cd737a2.0)"
     /** 官方 playlist_subscribe 模块收藏时强制携带的反作弊 token（NeteaseCloudMusicApi config.json），可能随官方轮换失效 */
-    private const val CHECK_TOKEN =
+    internal const val CHECK_TOKEN =
         "9ca17ae2e6ffcda170e2e6ee8af14fbabdb988f225b3868eb2c15a879b9a83d274a790ac8ff54a97b889d5d42af0feaec3b92af58cff99c470a7eafd88f75e839a9ea7c14e909da883e83fb692a3abdb6b92adee9e"
     private const val WEAPI_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0"

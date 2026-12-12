@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 扫码登录：相机拍摄的临时照片放在 cacheDir/scan 下，通过 FileProvider 授权给相机应用 -->
+<paths>
+    <cache-path
+        name="scan"
+        path="scan/" />
+</paths>

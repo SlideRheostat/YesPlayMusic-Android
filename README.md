@@ -55,6 +55,7 @@
 
 ### 账号
 - 网易云 App 扫码登录
+- 反向扫码授权：已登录设备扫描其它设备上的登录二维码，为对方授权登录（对照官方 `login/qrcode/server/login`，type=1）
 - 手机号 + 短信验证码登录（国家/地区代码、60 秒倒计时，与扫码登录可切换）
 - 登录态、Cookie、用户资料持久化
 - 红心歌曲同步
@@ -269,8 +270,8 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ### 版本信息
 
-- `versionName`: 3.8.21
-- `versionCode`: 163
+- `versionName`: 3.8.34
+- `versionCode`: 176
 - `applicationId`: `com.yesplaymusic.mobile`
 - 源码 namespace: `com.litemusic`
 
